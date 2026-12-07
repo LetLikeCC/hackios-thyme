@@ -47,6 +47,7 @@
 #define THERMAL_COOL_MARGIN     50              /* 5 C under the limit before speeding up again */
 #define THERMAL_COOL_TICKS      4               /* ... and for this many ticks in a row (one second) */
 #define THERMAL_EMERGENCY_TICKS 8               /* two seconds past the stop: the run ends (a panic) */
+#define THERMAL_RETURN_TICKS    8              /* orderly return after about two seconds */
 #define THERMAL_BLIND_TICKS     20              /* five seconds with no CPU reading: slow to half and say so */
 
 #define THERMAL_BATTERY_WARM    450             /* the battery's temperature: 45 C, at least MODERATE */
@@ -122,6 +123,20 @@ thermal_gov_init(struct thermal_gov *g, const int top[THERMAL_DOMAINS])
 	}
 }
 
+/* Count consecutive valid samples at the configured absolute return temperature. */
+static inline bool
+thermal_return_due(unsigned *ticks, int16_t peak, uint32_t limit_celsius)
+{
+	if (limit_celsius == 0 || peak == THERMAL_INVALID || peak < (int)limit_celsius * 10) {
+		*ticks = 0;
+		return false;
+	}
+	if (*ticks >= THERMAL_RETURN_TICKS) {
+		return false;
+	}
+	return ++*ticks == THERMAL_RETURN_TICKS;
+}
+
 static inline int
 thermal_clamp(int v, int lo, int hi)
 {
@@ -134,7 +149,7 @@ thermal_clamp(int v, int lo, int hi)
  * the level in `g`; returns THERMAL_* flags.
  */
 static inline unsigned
-thermal_gov_step(struct thermal_gov *g, const int16_t *tenths, int battery)
+thermal_gov_step(struct thermal_gov *g, const int16_t *tenths, int battery, int zone_count)
 {
 	int excess[THERMAL_DOMAINS], package = -10000, worst = -10000, worst_zone = -1, any_cpu = 0, critical = 0;
 	int old_cap[THERMAL_DOMAINS], old_level = g->level, level;
@@ -145,7 +160,7 @@ thermal_gov_step(struct thermal_gov *g, const int16_t *tenths, int battery)
 		old_cap[d] = g->cap[d];
 	}
 	/* how far past its limit each zone is (negative: under it), and the worst of them */
-	for (int z = 0; z < THERMAL_ZONES; z++) {
+	for (int z = 0; z < zone_count; z++) {
 		const struct thermal_zone *zone = &hakios_thermal_zones[z];
 		int t = tenths[z], over;
 

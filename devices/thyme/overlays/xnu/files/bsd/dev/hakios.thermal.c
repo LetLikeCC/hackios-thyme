@@ -1,7 +1,7 @@
 /*
- * The thermal service of the POCO X5 Pro (redwood): every quarter of a second the SoC's 27 temperature
- * sensors are read, the governor of sys/hakios.thermal.h decides how fast each group of processor
- * cores may run and how hot iOS should be told the phone is, and that is carried out.
+ * The thermal service for redwood and thyme reads the selected board's TSENS channels every
+ * quarter second. The governor in sys/hakios.thermal.h determines CPU limits and reports
+ * thermal pressure to iOS.
  *
  * Why there has to be one: with cpufreq=1 this kernel puts every group of cores it uses at the top of
  * its frequency table (bsd/dev/hakios.cpufreq.c) and nothing ever lowers it again -- Android's thermal
@@ -51,6 +51,7 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
+extern void loader_request_thermal_stop(void);
 
 #define TSENS0_TM               hakios_board_addr("tsens0", 0x0c263000UL)    /* dt: tsens@c222000, "tsens_tm_physical" */
 #define TSENS1_TM               hakios_board_addr("tsens1", 0x0c265000UL)    /* dt: tsens@c223000 */
@@ -62,6 +63,26 @@ extern void loader_log_putc(char c);
 static vm_offset_t tsens[2];
 static struct thermal_gov gov;
 static int16_t readings[THERMAL_ZONES];
+static int thermal_zone_count = THERMAL_ZONES;
+
+/* The thyme DTB shares tsens0/0..14 with redwood. Use its own remaining channels. */
+#define THYME_SHARED_ZONES 15
+static const struct thermal_zone thyme_peripheral_zones[] = {
+	{ "gpuss-0", 0, 15, THERMAL_NO_CPU, 950, 1150 },
+	{ "aoss-1", 1, 0, THERMAL_NO_CPU, 1000, 1150 },
+	{ "cwlan", 1, 1, THERMAL_NO_CPU, 1000, 1150 },
+	{ "video", 1, 2, THERMAL_NO_CPU, 1000, 1150 },
+	{ "ddr", 1, 3, THERMAL_NO_CPU, 1000, 1150 },
+	{ "q6-hvx", 1, 4, THERMAL_NO_CPU, 1000, 1150 },
+	{ "camera", 1, 5, THERMAL_NO_CPU, 1000, 1150 },
+	{ "cmpss", 1, 6, THERMAL_NO_CPU, 1000, 1150 },
+	{ "npu", 1, 7, THERMAL_NO_CPU, 1000, 1150 },
+	{ "gpuss-1", 1, 8, THERMAL_NO_CPU, 950, 1150 },
+};
+#define THYME_THERMAL_ZONES (THYME_SHARED_ZONES + \
+    sizeof(thyme_peripheral_zones) / sizeof(thyme_peripheral_zones[0]))
+_Static_assert(THYME_THERMAL_ZONES <= THERMAL_ZONES, "thyme zones must fit the driver table");
+static uint32_t thermal_stop_celsius;
 static bool thermal_caps_on;                    /* cpufreq raised a group: there are caps to set */
 
 /* what the sysctls show, kept by the service's thread and read by anyone */
@@ -139,7 +160,7 @@ read_sensor(unsigned block, unsigned sensor)
 }
 
 static bool
-umi_board(void)
+thermal_board_is(const char *name)
 {
 	DTEntry chosen;
 	const void *board;
@@ -147,7 +168,7 @@ umi_board(void)
 
 	return SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
 	    SecureDTGetProperty(chosen, "hakios-board", &board, &size) == kSuccess &&
-	    size == 4 && memcmp(board, "umi", 4) == 0;
+	    size == strlen(name) + 1 && memcmp(board, name, size) == 0;
 }
 
 /* the table of kern.hakios.thermal, from this tick's readings and decisions */
@@ -172,7 +193,7 @@ write_text(int battery)
 			    gov.top[d], hakios_cpufreq_khz(d, gov.cap[d]) / 1000, hakios_cpufreq_khz(d, gov.top[d]) / 1000);
 		}
 	}
-	for (int z = 0; z < THERMAL_ZONES && n < sizeof(text); z++) {
+	for (int z = 0; z < thermal_zone_count && n < sizeof(text); z++) {
 		const struct thermal_zone *zone = &hakios_thermal_zones[z];
 
 		n += snprintf(text + n, sizeof(text) - n, "%-9s tsens%u/%-2u %6s C   limit %s, stop %s\n", zone->name, zone->block,
@@ -192,20 +213,27 @@ static void
 thermal_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	uint64_t ticks = 0;
-	bool was_blind = false;
+	unsigned return_ticks = 0;
+	bool was_blind = false, returning = false;
 
 	for (;;) {
 		int battery = hakios_battery_temperature();
 		unsigned flags;
+		int peak_zone = -1;
+		int16_t peak = THERMAL_INVALID;
 		char a[16];
 
 		battery = battery <= -273 ? -2730 : battery * 10;
-		for (int z = 0; z < THERMAL_ZONES; z++) {
+		for (int z = 0; z < thermal_zone_count; z++) {
 			readings[z] = read_sensor(hakios_thermal_zones[z].block, hakios_thermal_zones[z].sensor);
+			if (readings[z] > peak) {
+				peak = readings[z];
+				peak_zone = z;
+			}
 		}
-		flags = thermal_gov_step(&gov, readings, battery);
+		flags = thermal_gov_step(&gov, readings, battery, thermal_zone_count);
 
-		if ((flags & THERMAL_CAPS_CHANGED) && thermal_caps_on) {
+		if ((flags & THERMAL_CAPS_CHANGED) && thermal_caps_on && !returning) {
 			for (int d = 0; d < THERMAL_DOMAINS; d++) {
 				hakios_cpufreq_cap(d, gov.cap[d]);
 			}
@@ -226,6 +254,18 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 			    hakios_thermal_zones[gov.hottest].name, tenths_text(gov.hottest_temp, a, sizeof(a)),
 			    THERMAL_EMERGENCY_TICKS * THERMAL_TICK_MS);
 		}
+		if (!returning && thermal_return_due(&return_ticks, peak, thermal_stop_celsius)) {
+			returning = true;
+			if (thermal_caps_on) {
+				for (int d = 0; d < THERMAL_DOMAINS; d++) {
+					hakios_cpufreq_cap(d, 0);
+				}
+			}
+			tell("thermal: %s at %s C, thermal_stop=%u sustained for %d ms; requesting orderly return\n",
+			    hakios_thermal_zones[peak_zone].name, tenths_text(peak, a, sizeof(a)),
+			    thermal_stop_celsius, THERMAL_RETURN_TICKS * THERMAL_TICK_MS);
+			loader_request_thermal_stop();
+		}
 		if (++ticks % (60000 / THERMAL_TICK_MS) == 0) {
 			tell("thermal: a minute: %s, hottest %s at %s C, slowed %u times so far\n", thermal_level_name(gov.level),
 			    gov.hottest >= 0 ? hakios_thermal_zones[gov.hottest].name : "-", tenths_text(gov.hottest_temp, a, sizeof(a)),
@@ -238,15 +278,14 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 void
 hakios_thermal_init(void)
 {
-	uint32_t mode = 1;
+	uint32_t mode = 1, passive_celsius = 0;
 	int top[THERMAL_DOMAINS], raised = 0;
-	bool umi = umi_board();
 	thread_t thread;
 	char a[16];
 
-	if (umi) {
+	if (thermal_board_is("umi")) {
 		/* UMI's stock DTS sets cpu-1-0..7 cpufreq trips at 75,000 mC (sensors 7..14). */
-		for (int z = 0; z < THERMAL_ZONES; z++) {
+		for (int z = 0; z < thermal_zone_count; z++) {
 			if (hakios_thermal_zones[z].block == 0 && hakios_thermal_zones[z].sensor >= 7 &&
 			    hakios_thermal_zones[z].sensor <= 14) {
 				hakios_thermal_zones[z].passive = 750;
@@ -254,24 +293,50 @@ hakios_thermal_init(void)
 		}
 	}
 	PE_parse_boot_argn("thermal", &mode, sizeof(mode));
+	PE_parse_boot_argn("thermal_stop", &thermal_stop_celsius, sizeof(thermal_stop_celsius));
+	if (thermal_stop_celsius < 30 || thermal_stop_celsius > 105) {
+		thermal_stop_celsius = 0;
+	}
+	PE_parse_boot_argn("thermal_passive", &passive_celsius, sizeof(passive_celsius));
+	if (passive_celsius < 40 || passive_celsius > 95) {
+		passive_celsius = 0;
+	}
 	for (int d = 0; d < THERMAL_DOMAINS; d++) {
 		top[d] = hakios_cpufreq_top(d);
 		raised |= top[d] >= 0;
 	}
 	/* on the phone only: QEMU has no TSENS, and without cpufreq=1 the firmware's speeds are modest */
-	if (mode == 0 || (mode == 1 && !raised)) {
+	if (mode == 0 || (mode == 1 && !raised && thermal_stop_celsius == 0)) {
 		return;
+	}
+	if (thermal_board_is("thyme")) {
+		memcpy(&hakios_thermal_zones[THYME_SHARED_ZONES], thyme_peripheral_zones,
+		    sizeof(thyme_peripheral_zones));
+		thermal_zone_count = THYME_THERMAL_ZONES;
+	}
+	if (passive_celsius != 0) {
+		int16_t passive_deci = (int16_t)(passive_celsius * 10);
+
+		for (int z = 0; z < thermal_zone_count; z++) {
+			if (hakios_thermal_zones[z].passive > passive_deci) {
+				hakios_thermal_zones[z].passive = passive_deci;
+			}
+		}
+		tell("thermal: passive throttling threshold overridden to %u C\n", passive_celsius);
 	}
 	thermal_caps_on = raised && mode != 2;
 	tsens[0] = ml_io_map(TSENS0_TM, TSENS_TM_SIZE);
 	tsens[1] = ml_io_map(TSENS1_TM, TSENS_TM_SIZE);
 	thermal_gov_init(&gov, top);
-	for (int z = 0; z < THERMAL_ZONES; z++) {
+	for (int z = 0; z < thermal_zone_count; z++) {
 		readings[z] = read_sensor(hakios_thermal_zones[z].block, hakios_thermal_zones[z].sensor);
 	}
 	/* one reading of the prime core's sensor to the log: whether TSENS answers at all is the first thing to know */
-	tell("thermal: %d sensors; the prime core reads %s C; caps %s; every %d ms\n", THERMAL_ZONES,
-	    tenths_text(readings[13], a, sizeof(a)), thermal_caps_on ? "on" : "off (thermal=2: watching only)", THERMAL_TICK_MS);
+	tell("thermal: %d sensors; the prime core reads %s C; caps %s; every %d ms\n", thermal_zone_count,
+	    tenths_text(readings[14], a, sizeof(a)), thermal_caps_on ? "on" : "off (watching only)", THERMAL_TICK_MS);
+	if (thermal_stop_celsius != 0) {
+		tell("thermal: orderly return armed at %u C\n", thermal_stop_celsius);
+	}
 	if (kernel_thread_start(thermal_thread, NULL, &thread) != KERN_SUCCESS) {
 		tell("thermal: no thread: the cores are NOT watched\n");
 		return;

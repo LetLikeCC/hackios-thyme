@@ -1,27 +1,33 @@
 /*
- * The clock speed of the processor cores the kernel runs on, on the POCO X5 Pro (redwood).
- * Only with boot-arg cpufreq=1: the addresses are this phone's.
+ * The clock speed of the processor cores the kernel runs on, on the Xiaomi Mi 10S (thyme).
+ * Boot-arg cpufreq=1 enables the EPSS controller. cpufreq_dvfs=1 enables load-based requests.
  *
  * The boot loader leaves each group of cores at a modest frequency and expects the operating
  * system to ask for more. On this SoC that is one register write: the hardware ("EPSS") has
  * a table of frequencies per group and switches the clock source and the supply voltage by
- * itself when told which row is wanted. There is no reason for us ever to want less than the
- * top row, for every group that has a core of ours in it (one core, unless boot-arg cpus=N
- * says more).
+ * itself when told which row is wanted. Startup probes the available rows, and the runtime
+ * governor requests rows based on CPU load within the limit set by the thermal service.
  *
  * Register layout: Linux drivers/cpufreq/qcom-cpufreq-hw.c ("epss" variant).
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <machine/atomic.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.board.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+
+/* EPSS DVFS and startup cap from printlndarling/hakios-thyme c5617f8, APSL 2.0. */
+SYSCTL_DECL(_kern_hakios);
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -60,8 +66,15 @@ tell(const char *format, ...)
 #define EPSS_DOMAINS            3
 #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
 #define EPSS_TABLE_ROWS         40
+#define EPSS_CYCLE_COUNTER      0x3c4
 #define EPSS_PERF_STATE         0x320           /* the row that is wanted */
 #define XO_KHZ                  19200
+/*
+ * source 0 is the alternate clock (300 MHz in the stock thyme LUT, row 0).
+ * On local RAM boots, independent EPSS cycle measurements show hardware holds
+ * Silver at row 1 (403.2 MHz) when row 0 is requested; keep ALTERNATE_KHZ at
+ * 300000 so raise_domain() matches the stock 17-row policy0 table.
+ */
 #define ALTERNATE_KHZ           300000          /* source 0: a fixed 300 MHz */
 
 /* How fast a simple loop runs, in thousands of iterations per millisecond. */
@@ -90,7 +103,61 @@ domain_of(uint32_t phys_id)
 /* each group's registers and the highest row of its table, once raised: for the thermal service's caps */
 static vm_offset_t epss_base[EPSS_DOMAINS];
 static int epss_top[EPSS_DOMAINS] = { -1, -1, -1 };
+static int epss_thermal_cap[EPSS_DOMAINS] = { -1, -1, -1 };
+static int epss_cur_row[EPSS_DOMAINS] = { -1, -1, -1 };
 static uint32_t epss_khz[EPSS_DOMAINS][EPSS_TABLE_ROWS];
+#define STARTUP_MIN_KHZ 600000u
+#define STARTUP_MAX_KHZ 1200000u
+#define STARTUP_DURATION_S 60u
+#define STARTUP_RELEASE_MS 500u
+
+static uint32_t epss_startup_max_khz = STARTUP_MAX_KHZ;
+static int epss_startup_cap[EPSS_DOMAINS];
+static uint64_t epss_startup_deadline;
+static bool cpufreq_dvfs_active;
+static int cpu_dvfs_switches;
+static bool epss_cycles_ready;
+
+/* The DVFS decision and its EPSS write share the thermal cap's lock. */
+static LCK_GRP_DECLARE(epss_group, "thyme-epss");
+static LCK_MTX_DECLARE(epss_lock, &epss_group);
+
+SYSCTL_INT(_kern_hakios, OID_AUTO, cpu_dvfs_switches,
+    CTLFLAG_RD | CTLFLAG_ANYBODY, &cpu_dvfs_switches, 0,
+    "Number of runtime SM8250 EPSS CPU DVFS transitions");
+
+static int
+startup_row(uint32_t domain, int top)
+{
+	while (top > 0 && epss_khz[domain][top] > epss_startup_max_khz) {
+		top--;
+	}
+	return top;
+}
+
+static int
+startup_released_rows(uint64_t now)
+{
+	uint64_t elapsed_ns;
+
+	if (now < epss_startup_deadline) {
+		return 0;
+	}
+	absolutetime_to_nanoseconds(now - epss_startup_deadline, &elapsed_ns);
+	return (int)MIN(EPSS_TABLE_ROWS, elapsed_ns / (STARTUP_RELEASE_MS * (uint64_t)NSEC_PER_MSEC));
+}
+
+/* Keep the thermal cap in force while the startup cap opens one row at a time. */
+static int
+effective_cap(uint32_t domain, uint64_t now)
+{
+	const int thermal_cap = epss_thermal_cap[domain];
+
+	if (epss_startup_deadline == 0) {
+		return thermal_cap;
+	}
+	return MIN(thermal_cap, epss_startup_cap[domain] + startup_released_rows(now));
+}
 
 static void
 raise_domain(uint32_t domain, uint32_t cores)
@@ -112,11 +179,19 @@ raise_domain(uint32_t domain, uint32_t cores)
 	}
 	epss_base[domain] = base;
 	epss_top[domain] = (int)top;
+	if (epss_startup_deadline != 0 && epss_khz[domain][0] > epss_startup_max_khz) {
+		tell("cpufreq: group %u has a %u kHz hardware floor above the %u kHz startup ceiling\n",
+		    domain, epss_khz[domain][0], epss_startup_max_khz);
+	}
+	epss_thermal_cap[domain] = (int)top;
+	epss_startup_cap[domain] = startup_row(domain, (int)top);
+	int target = effective_cap(domain, mach_absolute_time());
+	epss_cur_row[domain] = target;
 	was = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
-	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
+	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = (uint32_t)target;
 	delay_for_interval(20, NSEC_PER_MSEC);
-	tell("cpufreq: group %u (%u of our cores): row %u -> %u of the frequency table, %u MHz\n", domain, cores, was, top,
-	    top_khz / 1000);
+	tell("cpufreq: group %u (%u of our cores): row %u -> %d of the frequency table, %u MHz\n", domain, cores, was, target,
+	    epss_khz[domain][target] / 1000);
 }
 
 /*
@@ -140,6 +215,15 @@ hakios_cpufreq_khz(uint32_t domain, int row)
 	return epss_khz[domain][row];
 }
 
+static void
+epss_set_row_locked(uint32_t domain, int row)
+{
+	epss_cur_row[domain] = row;
+	*(volatile uint32_t *)(epss_base[domain] + EPSS_PERF_STATE) = (uint32_t)row;
+	/* Order this device write before a different CPU can request a row. */
+	__builtin_arm_dsb(DSB_SY);
+}
+
 void
 hakios_cpufreq_cap(uint32_t domain, int row)
 {
@@ -152,7 +236,232 @@ hakios_cpufreq_cap(uint32_t domain, int row)
 	if (row > epss_top[domain]) {
 		row = epss_top[domain];
 	}
-	*(volatile uint32_t *)(epss_base[domain] + EPSS_PERF_STATE) = (uint32_t)row;
+	lck_mtx_lock(&epss_lock);
+	epss_thermal_cap[domain] = row;
+	int target = effective_cap(domain, mach_absolute_time());
+	if (!cpufreq_dvfs_active || epss_cur_row[domain] > target) {
+		epss_set_row_locked(domain, target);
+	}
+	lck_mtx_unlock(&epss_lock);
+}
+
+static int
+cpu_dvfs_requested_khz(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t khz[EPSS_DOMAINS] = { 0 };
+
+	lck_mtx_lock(&epss_lock);
+	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+		if (epss_top[d] >= 0) {
+			int row = (int)*(volatile uint32_t *)(epss_base[d] + EPSS_PERF_STATE);
+			khz[d] = hakios_cpufreq_khz(d, row);
+		}
+	}
+	lck_mtx_unlock(&epss_lock);
+	return SYSCTL_OUT(req, khz, sizeof(khz));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_dvfs_requested_khz,
+    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, cpu_dvfs_requested_khz,
+    "S,epss_khz", "EPSS requested frequency in kHz for the silver, gold and prime domains");
+
+/* Physical core numbering follows the stock thyme DTB, even with a CPU mask. */
+struct epss_cycle_sample {
+	uint64_t timestamp_ns, idle_ns;
+	uint32_t cycles, requested_khz;
+};
+
+static int
+cpu_epss_cycles(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	static const uint32_t first_core[EPSS_DOMAINS] = { 0, 4, 7 };
+	struct epss_cycle_sample samples[8] = { 0 };
+	const ml_topology_info_t *topology = ml_get_topology_info();
+
+	if (!os_atomic_load(&epss_cycles_ready, acquire)) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&epss_lock);
+	for (unsigned i = 0; i < topology->num_cpus; i++) {
+		uint32_t phys_id = topology->cpus[i].phys_id;
+		uint32_t core = (phys_id >> 8) & 0xff;
+		uint32_t domain = domain_of(phys_id);
+		uint64_t idle;
+
+		if (core >= 8 || !epss_base[domain] || !ml_cpu_idle_time(i, &idle)) {
+			continue;
+		}
+		vm_offset_t base = epss_base[domain];
+		unsigned offset = EPSS_CYCLE_COUNTER + 4 * (core - first_core[domain] + 1);
+		int row = (int)*(volatile uint32_t *)(base + EPSS_PERF_STATE);
+
+		samples[core].cycles = *(volatile uint32_t *)(base + offset);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &samples[core].timestamp_ns);
+		absolutetime_to_nanoseconds(idle, &samples[core].idle_ns);
+		samples[core].requested_khz = hakios_cpufreq_khz(domain, row);
+	}
+	lck_mtx_unlock(&epss_lock);
+	return SYSCTL_OUT(req, samples, sizeof(samples));
+}
+/* Cycle register and accumulation layout from Xiaomi alioth-r-oss 2fdca387. */
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_epss_cycles,
+    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, cpu_epss_cycles,
+    "S,epss_cycle_samples", "Physical CPU cycle counters, idle time and requested frequency");
+
+static int
+cpufreq_idle_row(uint32_t domain, int cap)
+{
+	int idle_row = cap / 3;
+
+	for (int r = 0; r <= cap; r++) {
+		if (epss_khz[domain][r] >= 600000) {
+			idle_row = r;
+			break;
+		}
+	}
+	return idle_row <= cap ? idle_row : cap;
+}
+
+struct cpu_idle_sample {
+	uint64_t idle;
+	bool valid;
+};
+
+static bool
+sample_cpu_busy(unsigned cpu, struct cpu_idle_sample *previous, uint64_t elapsed, uint32_t *busy_pct)
+{
+	uint64_t idle = 0;
+	bool valid = ml_cpu_idle_time((int)cpu, &idle);
+	bool have_delta = valid && previous->valid && idle >= previous->idle && elapsed > 0;
+	uint64_t last_idle = previous->idle;
+
+	previous->idle = idle;
+	previous->valid = valid;
+	if (!have_delta) {
+		return false;
+	}
+	*busy_pct = (uint32_t)(100 * (elapsed - MIN(elapsed, idle - last_idle)) / elapsed);
+	return true;
+}
+
+static void
+cpufreq_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	struct cpu_idle_sample idle_before[MAX_CPUS] = { 0 };
+	uint64_t then = mach_absolute_time();
+	uint32_t quiet_ticks[EPSS_DOMAINS] = { 0 };
+	uint32_t busy_ticks[EPSS_DOMAINS] = { 0 };
+	bool startup_pending = epss_startup_deadline != 0;
+	bool startup_releasing = false;
+	bool first_released_row[EPSS_DOMAINS] = { false };
+	int release_rows = 0;
+
+	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+		release_rows = MAX(release_rows, epss_top[d] - epss_startup_cap[d]);
+	}
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+		idle_before[i].valid = ml_cpu_idle_time((int)i, &idle_before[i].idle);
+	}
+
+	for (;;) {
+		uint32_t max_busy[EPSS_DOMAINS] = { 0 };
+		uint64_t now, dt;
+
+		delay_for_interval(200, NSEC_PER_MSEC);
+		now = mach_absolute_time();
+		dt = now > then ? now - then : 1;
+		then = now;
+		if (startup_pending && now >= epss_startup_deadline) {
+			startup_pending = false;
+			startup_releasing = true;
+			bzero(busy_ticks, sizeof(busy_ticks));
+			bzero(quiet_ticks, sizeof(quiet_ticks));
+			tell("cpufreq: startup ceiling releasing one row per %u ms\n", STARTUP_RELEASE_MS);
+		}
+		if (startup_releasing && startup_released_rows(now) >= release_rows) {
+			startup_releasing = false;
+			lck_mtx_lock(&epss_lock);
+			epss_startup_deadline = 0;
+			lck_mtx_unlock(&epss_lock);
+			tell("cpufreq: startup ceiling released; ordinary DVFS with thermal limits\n");
+		}
+
+		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+			uint32_t pct, domain = domain_of(topology->cpus[i].phys_id);
+
+			if (!sample_cpu_busy(i, &idle_before[i], dt, &pct)) {
+				continue;
+			}
+			if (domain < EPSS_DOMAINS && pct > max_busy[domain]) {
+				max_busy[domain] = pct;
+			}
+		}
+
+		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+			if (epss_top[d] < 0) {
+				continue;
+			}
+
+			lck_mtx_lock(&epss_lock);
+			const int cap = effective_cap(d, now);
+			const int idle_r = cpufreq_idle_row(d, cap);
+			const int mid_r = idle_r + (cap - idle_r) / 3;
+			int target = epss_cur_row[d];
+
+			/* Thresholds aligned with printlndarling/hakios-thyme 6f7bcfcc. */
+			if (max_busy[d] >= 90) {
+				quiet_ticks[d] = 0;
+				busy_ticks[d]++;
+				if (target < mid_r) {
+					target = mid_r;
+				} else if (busy_ticks[d] >= 6 && target < cap) {
+					target = MIN(cap, target + 1);
+				}
+			} else if (max_busy[d] >= 50) {
+				busy_ticks[d] = 0;
+				quiet_ticks[d] = 0;
+				if (target < mid_r) {
+					target = mid_r;
+				} else if (target > mid_r) {
+					target = MAX(mid_r, target - 1);
+				}
+			} else if (max_busy[d] < 25) {
+				busy_ticks[d] = 0;
+				quiet_ticks[d]++;
+				if (target > mid_r) {
+					target = mid_r;
+				} else if (quiet_ticks[d] >= 2) {
+					target = idle_r;
+				}
+			} else {
+				busy_ticks[d] = 0;
+				quiet_ticks[d] = 0;
+				if (target > mid_r) {
+					target = mid_r;
+				}
+			}
+			if (target > cap) {
+				target = cap;
+			}
+			bool log_transition = false;
+			bool log_release = startup_releasing && !first_released_row[d] &&
+			    target > epss_startup_cap[d];
+			if (log_release) {
+				first_released_row[d] = true;
+			}
+			if (target != epss_cur_row[d]) {
+				epss_set_row_locked(d, target);
+				log_transition = ++cpu_dvfs_switches <= 12;
+			}
+			lck_mtx_unlock(&epss_lock);
+			if (log_transition || log_release) {
+				tell("cpufreq: %s: group %u -> row %d (%u MHz)\n",
+				    log_release ? "startup release" : "dvfs", d, target, epss_khz[d][target] / 1000);
+			}
+		}
+	}
 }
 
 /*
@@ -304,7 +613,8 @@ static void
 load_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time();
+	struct cpu_idle_sample idle_before[MAX_CPUS] = { 0 };
+	uint64_t then = mach_absolute_time();
 
 	for (;;) {
 		char line[192];
@@ -316,16 +626,13 @@ load_thread(void *arg __unused, wait_result_t wr __unused)
 		absolutetime_to_nanoseconds(now, &us);
 		at = snprintf(line, sizeof(line), "tl: u at %llu", us / 1000);
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-			uint64_t idle = 0, busy;
+			uint32_t pct;
 
-			if (!ml_cpu_idle_time((int)i, &idle)) {
+			if (!sample_cpu_busy(i, &idle_before[i], now - then, &pct)) {
 				continue;
 			}
-			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
-			idle_before[i] = idle;
 			if (at < (int)sizeof(line) - 12) {
-				at += snprintf(line + at, sizeof(line) - at, " %u:%llu", (topology->cpus[i].phys_id >> 8) & 0xff,
-				    100 * busy / (now - then));
+				at += snprintf(line + at, sizeof(line) - at, " %u:%u", (topology->cpus[i].phys_id >> 8) & 0xff, pct);
 			}
 		}
 		then = now;
@@ -603,7 +910,8 @@ void
 hakios_cpufreq_init(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint32_t enabled = 0, cores[EPSS_DOMAINS] = { 0 }, before, here;
+	uint32_t enabled = 0, membench = 0, cores[EPSS_DOMAINS] = { 0 }, before, here;
+	uint32_t dvfs = 0, startup = 0;
 
 	load_start();
 	enabled = 2;
@@ -621,6 +929,18 @@ hakios_cpufreq_init(void)
 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
 		cores[domain_of(topology->cpus[i].phys_id)]++;
 	}
+	PE_parse_boot_argn("cpufreq_dvfs", &dvfs, sizeof(dvfs));
+	if (dvfs != 0 && PE_parse_boot_argn("cpufreq_startup", &startup, sizeof(startup)) && startup != 0 && startup <= 600) {
+		uint32_t seconds = startup == 1 ? STARTUP_DURATION_S : startup;
+
+		uint32_t khz;
+		if (PE_parse_boot_argn("cpufreq_startup_khz", &khz, sizeof(khz)) &&
+		    khz >= STARTUP_MIN_KHZ && khz <= STARTUP_MAX_KHZ) {
+			epss_startup_max_khz = khz;
+		}
+		clock_interval_to_deadline(seconds, NSEC_PER_SEC, &epss_startup_deadline);
+		tell("cpufreq: startup ceiling %u MHz for %u s\n", epss_startup_max_khz / 1000, seconds);
+	}
 	/* (whichever core this thread happens to be on, and stays on or not: it only goes to the log) */
 	here = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
 	before = loop_speed();
@@ -629,10 +949,37 @@ hakios_cpufreq_init(void)
 			raise_domain(domain, cores[domain]);
 		}
 	}
+	uint32_t cycles = 0;
+	DTEntry chosen;
+	const void *board;
+	unsigned size;
+	if (PE_parse_boot_argn("cpufreq_cycles", &cycles, sizeof(cycles)) && cycles == 1 &&
+	    SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+	    SecureDTGetProperty(chosen, "hakios-board", &board, &size) == kSuccess &&
+	    size == sizeof("thyme") && memcmp(board, "thyme", size) == 0) {
+		os_atomic_store(&epss_cycles_ready, true, release);
+	}
 	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
-	if (PE_parse_boot_argn("membench", &enabled, sizeof(enabled)) && enabled == 1) {
+	if (dvfs != 0) {
+		thread_t dvfs_thread;
+
+		cpufreq_dvfs_active = true;
+		if (kernel_thread_start(cpufreq_dvfs_thread, NULL, &dvfs_thread) == KERN_SUCCESS) {
+			thread_deallocate(dvfs_thread);
+		} else {
+			cpufreq_dvfs_active = false;
+			if (epss_startup_deadline != 0) {
+				epss_startup_deadline = UINT64_MAX;
+			}
+			tell("cpufreq: DVFS worker unavailable; retaining the startup ceiling if set\n");
+		}
+	}
+	/* membench has its own variable: when the boot-arg is absent, the cpufreq value (2 means on) must not start the benchmark */
+	/* membench=1: run the memory benchmark after CPU probing (2 runs it on a background thread) */
+	PE_parse_boot_argn("membench", &membench, sizeof(membench));
+	if (membench == 1) {
 		memory_bench();
-	} else if (enabled == 2) {
+	} else if (membench == 2) {
 		thread_t thread;
 
 		if (kernel_thread_start(bench_all, NULL, &thread) == KERN_SUCCESS) {
