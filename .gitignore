@@ -5,3 +5,6 @@
 logs/
 out/
 .android/
+__pycache__/
+*.pyc
+*.bak
