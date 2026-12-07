@@ -20,8 +20,13 @@ extern bool umi_wifi_is_board(void);
 extern void hakios_tl(const char *, ...) __printflike(1, 2);
 extern void loader_return(void);
 extern int umi_rpmh_bluetooth_power(void);
-extern int umi_bluetooth_publish(const uint8_t address[6],const uint8_t commands[64]);
+extern int umi_bluetooth_publish(const uint8_t address[6], const uint8_t commands[64], uint32_t transport_speed);
 extern void umi_bluetooth_set_ready(bool ready);
+#define BT_LOW_SPEED 115200u
+#define BT_HIGH_SPEED 3000000u
+#define BT_QCA_BAUDRATE_115200 0u
+#define BT_QCA_BAUDRATE_3000000 14u
+static uint32_t bt_transport_speed = BT_LOW_SPEED;
 static uint32_t bt_read(vm_offset_t base, uint32_t offset)
 {
     uint32_t value = *(volatile uint32_t *)(base + offset);
@@ -259,8 +264,10 @@ static int bt_qca_firmware(vm_offset_t uart)
     if (mode != 0 && mode != 3) return EINVAL;
     if (umi_bt_nvm_size > sizeof(bt_nvm_work)) return E2BIG;
     memcpy(bt_nvm_work, umi_bt_nvm, umi_bt_nvm_size);
-    if (hakios_bt_qca6390_nvm_prepare(bt_nvm_work, umi_bt_nvm_size)) return EINVAL;
-    hakios_tl("UMI BT: loading htbtfw20/htnv20 at 115200 baud (Hastings tag17 byte1)\n");
+    uint8_t qca_baudrate = bt_transport_speed == BT_HIGH_SPEED ?
+        BT_QCA_BAUDRATE_3000000 : BT_QCA_BAUDRATE_115200;
+    if (hakios_bt_qca6390_nvm_prepare_baud(bt_nvm_work, umi_bt_nvm_size, qca_baudrate)) return EINVAL;
+    hakios_tl("UMI BT: loading htbtfw20/htnv20 at %u baud (Hastings tag17 byte1)\n", bt_transport_speed);
     error = bt_qca_download(uart, umi_bt_patch, umi_bt_patch_size, mode == 3);
     if (error) return error;
     delay(10000);
@@ -414,8 +421,8 @@ static errno_t bt_control_setopt(kern_ctl_ref ref,uint32_t unit,void *info,int o
     if(opt==(uint32_t)TIOCSETA || opt==(uint32_t)TIOCSETAW || opt==(uint32_t)TIOCSETAF) {
         if(length!=sizeof(struct termios) || !data) return EINVAL;
         const struct termios *settings=data;
-        if((settings->c_ispeed && settings->c_ispeed!=115200) ||
-            (settings->c_ospeed && settings->c_ospeed!=115200)) return EINVAL;
+        if((settings->c_ispeed && settings->c_ispeed!=bt_transport_speed) ||
+            (settings->c_ospeed && settings->c_ospeed!=bt_transport_speed)) return EINVAL;
         lck_mtx_lock(&bt_control_lock);
         bt_control_termios=*settings;
         lck_mtx_unlock(&bt_control_lock);
@@ -506,10 +513,10 @@ static int bt_control_start(vm_offset_t uart)
     registration.ctl_getopt=bt_control_getopt;
     registration.ctl_setopt=bt_control_setopt;
     bt_control_termios.c_cflag=CS8|CREAD|CLOCAL;
-    bt_control_termios.c_ispeed=bt_control_termios.c_ospeed=115200;
+    bt_control_termios.c_ispeed=bt_control_termios.c_ospeed=bt_transport_speed;
     int error=ctl_register(&registration,&bt_control);
     if(error) return error;
-    error=umi_bluetooth_publish(bt_public_address,bt_supported_commands);
+    error=umi_bluetooth_publish(bt_public_address,bt_supported_commands,bt_transport_speed);
     if(error) { ctl_deregister(bt_control); return error; }
     bt_control_uart=uart;
     bt_host_awake=false;
@@ -521,13 +528,20 @@ static int bt_control_start(vm_offset_t uart)
     hakios_tl("UMI BT: persistent H4 endpoint ready: com.hakios.bluetooth\n");
     return 0;
 }
-/* Set the documented QUPv3 fractional root to 7.3728 MHz. GPLL0_OUT_EVEN
- * is parent selector 6; 384/15625 gives an exact UART sampling clock. */
-static bool bt_uart_clock(vm_offset_t gcc)
+/* GPLL0_OUT_EVEN is 300 MHz. Program an exact fractional root for the QUP's
+ * 16x UART sampling clock; 115200 uses /4 and 3 Mbaud uses /1. */
+static bool bt_uart_clock(vm_offset_t gcc,uint32_t clock_hz)
 {
-    bt_write(gcc,0x17738,384);
-    bt_write(gcc,0x1773c,~(15625u-384u)&0xffff);
-    bt_write(gcc,0x17740,~15625u&0xffff);
+    const uint64_t parent_hz = 300000000ull, denominator = 15625ull;
+    uint64_t numerator = (uint64_t)clock_hz * denominator / parent_hz;
+    if (!numerator || numerator * parent_hz != (uint64_t)clock_hz * denominator ||
+        numerator > 0xffff) {
+        hakios_tl("UMI BT: unsupported UART root %u Hz\n",clock_hz);
+        return false;
+    }
+    bt_write(gcc,0x17738,(uint32_t)numerator);
+    bt_write(gcc,0x1773c,~(uint32_t)(denominator-numerator)&0xffff);
+    bt_write(gcc,0x17740,~(uint32_t)denominator&0xffff);
     bt_write(gcc,0x17734,0x2601); /* dual-edge M/N, GPLL0-even, /1 */
     bt_write(gcc,0x17730,1);
     for(unsigned i=0;i<10000;i++) {
@@ -535,6 +549,59 @@ static bool bt_uart_clock(vm_offset_t gcc)
         delay(1);
     }
     return false;
+}
+static int bt_uart_configure_divider(vm_offset_t uart,uint32_t speed)
+{
+    uint32_t divider;
+    if (speed == BT_LOW_SPEED) {
+        divider = 4;
+    } else if (speed == BT_HIGH_SPEED) {
+        divider = 1;
+    } else {
+        return EINVAL;
+    }
+    uint32_t config=(divider<<4)|1;
+    bt_write(uart,0x48,config);
+    bt_write(uart,0x4c,config);
+    bt_write(uart,0x7c,0);
+    delay(1000);
+    return 0;
+}
+static int bt_uart_configure_speed(vm_offset_t gcc,vm_offset_t uart,uint32_t speed)
+{
+    uint32_t root = speed == BT_LOW_SPEED ? 7372800 :
+        (speed == BT_HIGH_SPEED ? 48000000 : 0);
+    if (!root) return EINVAL;
+    if (!bt_uart_clock(gcc,root)) return EIO;
+    int error=bt_uart_configure_divider(uart,speed);
+    if(error) return error;
+    hakios_tl("UMI BT: UART %u baud root=%u cfg=%#x\n",
+        speed,root,bt_read(uart,0x48));
+    return 0;
+}
+static int bt_qca_set_speed(vm_offset_t gcc,vm_offset_t uart,uint32_t speed)
+{
+    if (speed == BT_LOW_SPEED) return 0;
+    if (speed != BT_HIGH_SPEED) return EINVAL;
+    uint8_t command[] = {1,0x48,0xfc,1,BT_QCA_BAUDRATE_3000000};
+    int error=bt_uart_tx(uart,command,sizeof(command));
+    if (error) {
+        hakios_tl("UMI BT: high-speed command failed errno=%d\n",error);
+        return error;
+    }
+    /* QCA6390 is not in Linux's short-settle switch; use its 300 ms path. */
+    delay(300000);
+    error=bt_uart_configure_speed(gcc,uart,speed);
+    if (error) return error;
+    /* Drain any transition glitch bytes latched in the GENI RX FIFO during the baud switch. */
+    unsigned depth=(bt_read(uart,0xe28)>>16)&0x3f;
+    unsigned words=bt_read(uart,0x804)&0x1ffffff;
+    for(unsigned w=0; w<words && w<depth; w++) (void)bt_read(uart,0x780);
+    bt_write(uart,0x648,0xffffffff);
+    bt_rx_head=bt_rx_tail=0;
+    memset(&bt_rx_packet,0,sizeof(bt_rx_packet));
+    hakios_tl("UMI BT: controller and host moved to %u baud\n",speed);
+    return 0;
 }
 static void bt_gpio(vm_offset_t gpio,unsigned pin,unsigned cfg,bool high)
 {
@@ -565,7 +632,7 @@ static bool bt_hci_probe(vm_offset_t gcc,vm_offset_t gpio,vm_offset_t uart,bool 
     uint32_t root[5]={bt_read(gcc,0x17730),bt_read(gcc,0x17734),bt_read(gcc,0x17738),bt_read(gcc,0x1773c),bt_read(gcc,0x17740)};
     uint32_t pin21=bt_read(gpio,21*0x1000),io21=bt_read(gpio,21*0x1000+4),pin124=bt_read(gpio,124*0x1000),io124=bt_read(gpio,124*0x1000+4);
     uint32_t pins[4]; for(unsigned p=0;p<4;p++) pins[p]=bt_read(gpio,(16+p)*0x1000);
-    static const uint32_t uregs[]={0x48,0x4c,0x22c,0x258,0x25c,0x260,0x264,0x268,0x26c,0x270,0x280,0x284,0x288,0x28c,0x294,0x2a4,0x2a8,0x80c,0x810,0x814};
+    static const uint32_t uregs[]={0x48,0x4c,0x7c,0x22c,0x258,0x25c,0x260,0x264,0x268,0x26c,0x270,0x280,0x284,0x288,0x28c,0x294,0x2a4,0x2a8,0x80c,0x810,0x814};
     uint32_t uvals[sizeof(uregs)/sizeof(uregs[0])];
     for(unsigned p=0;p<sizeof(uvals)/sizeof(uvals[0]);p++) uvals[p]=bt_read(uart,uregs[p]);
     uint32_t vote=bt_read(gcc,0x52008),mask=(1u<<6)|(1u<<7)|(1u<<16);
@@ -575,7 +642,7 @@ static bool bt_hci_probe(vm_offset_t gcc,vm_offset_t gpio,vm_offset_t uart,bool 
     unsigned i;
     for(i=0;i<10000;i++) if(!((bt_read(gcc,0x17004)|bt_read(gcc,0x17008)|bt_read(gcc,0x1772c))&0x80000000)) break; else delay(1);
     int error= i==10000 ? ETIMEDOUT : bt_uart_quiesce(uart);
-    if(!error && !bt_uart_clock(gcc)) error=ETIMEDOUT;
+    if(!error && !bt_uart_clock(gcc,7372800)) error=ETIMEDOUT;
     if(!error) error=umi_rpmh_bluetooth_power();
     if(error) { hakios_tl("UMI BT: power/clock setup failed errno=%d\n",error); goto cleanup; }
     /* Reset low, sideband awake, then release reset as the Android driver does. */
@@ -608,7 +675,8 @@ static bool bt_hci_probe(vm_offset_t gcc,vm_offset_t gpio,vm_offset_t uart,bool 
         hakios_tl("UMI BT: cold HCI=%#x manufacturer=%u LMP subversion=%#x\n",
             event[7],bt_le16(event+11),bt_le16(event+13));
         if(firmware) {
-            error=bt_qca_firmware(uart);
+            error=bt_qca_set_speed(gcc,uart,bt_transport_speed);
+            if(!error) error=bt_qca_firmware(uart);
             if(!error && !runtime) error=bt_radio_scan(uart);
             if(!error && runtime) {
                 error=bt_control_start(uart);
@@ -642,6 +710,13 @@ void umi_bluetooth_init(void)
     if (runtime) probe = 5;
     else if (!diagnostic || probe < 1 || probe > 5) return;
     if (!umi_wifi_is_board()) { hakios_tl("UMI BT: board identity mismatch\n"); return; }
+    uint32_t requested_speed = BT_LOW_SPEED;
+    if (PE_parse_boot_argn("bt_baud", &requested_speed, sizeof(requested_speed)) &&
+        requested_speed != BT_LOW_SPEED && requested_speed != BT_HIGH_SPEED) {
+        hakios_tl("UMI BT: unsupported UART speed %u\n", requested_speed);
+        return;
+    }
+    bt_transport_speed = requested_speed;
     vm_offset_t gcc = ml_io_map(0x00100000, 0x80000);
     vm_offset_t gpio = ml_io_map(0x0f900000, 0x80000);
     if (!gcc || !gpio) { hakios_tl("UMI BT: GCC/TLMM mapping failed\n"); if(!runtime) loader_return(); return; }

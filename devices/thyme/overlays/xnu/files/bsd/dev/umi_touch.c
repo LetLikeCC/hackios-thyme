@@ -456,7 +456,11 @@ void umi_touch_init(void)
     if (st.started || !PE_parse_boot_argn("umi_touch", &enabled, sizeof(enabled)) || enabled != 1) return;
     if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
         SecureDTGetProperty(chosen, "hakios-board", &board, &size) != kSuccess ||
-        size != 4 || memcmp(board, "umi", 4)) { printf("UMI FTS: board mismatch\n"); return; }
+        !((size == sizeof("umi") && !memcmp(board, "umi", sizeof("umi"))) ||
+          (size == sizeof("thyme") && !memcmp(board, "thyme", sizeof("thyme"))))) {
+        printf("UMI FTS: board mismatch\n");
+        return;
+    }
     st.started = true;
     thread_t thread;
     kern_return_t kr = kernel_thread_start(umi_touch_thread, NULL, &thread);

@@ -20,8 +20,15 @@ source = source.replace('[ -f $L ] || L=prebuilt/loader.efi',
 source = source.replace('/darwin-hakios-phone', '/hackios-phone')
 (sandbox / 'xl').write_text(source)
 (sandbox / 'xl').chmod(0o755)
+# 设备包预置件（mkbootimg/ramdisk/BootShim）——mkxnuimg.py 的 PREBUILT 指向这里
+if not (sandbox / 'devices').is_symlink(): (sandbox / 'devices').symlink_to(ROOT / 'devices', target_is_directory=True)
+# mkxnuimg.py 必须是实文件而非符号链接：其 HERE 取 parents[3]，
+# 符号链接被 resolve() 穿透后会指错仓库根
+_mkn = sandbox / 'mkxnuimg.py'
+if _mkn.is_symlink() or _mkn.exists(): _mkn.unlink()
+(_mkn).write_text((DEVICE / 'tools/mkimage.py').read_text())
+_mkn.chmod(0o755)
 for name, target in {'xnuloader': ROOT / 'xnuloader', 'prebuilt': ROOT / 'prebuilt',
-                     'mkxnuimg.py': DEVICE / 'tools/mkimage.py',
                      'userland': OUT / 'userland-build/userland'}.items():
     path = sandbox / name
     if not path.exists() and not path.is_symlink():

@@ -56,7 +56,7 @@ extern void hakios_tl(const char *, ...) __printflike(1, 2);
 
 static vm_offset_t intf, gcc_map, dispcc_map;
 static struct hakios_display_scan scan;
-static bool umi;
+static bool umi, thyme;
 static bool command_mode;
 static uint32_t te_initial, te_idle_start;
 
@@ -247,12 +247,17 @@ command_scan_start(void)
 	scan.lines = (uint32_t)(scan.frame_ns / scan.line_ns);
 	scan.shown = te_initial;
 	te_idle_start = busy_last + 32; /* margin after the last observed active DMA line */
-	if (scan.lines < scan.shown || scan.lines > 8192 || te_idle_start >= scan.lines) return 0;
+	/* Thyme's TE counter wraps before it counts the number of lines DMA writes. */
+	if ((!thyme && scan.lines < scan.shown) || scan.lines > 8192 || te_idle_start >= scan.lines) {
+		printf("display: invalid TE window: %u phase lines, %u DMA lines, idle at %u\n",
+		    scan.lines, scan.shown, te_idle_start);
+		return 0;
+	}
 	scan.millihz = (uint32_t)(1000000000000ULL / scan.frame_ns);
 	command_mode = true;
 	scan.ok = 1;
-	printf("display: UMI command TE: %u.%03u Hz, %u ns/line, %u phase lines; DMA idle after %u; staged presentation enabled\n",
-	    scan.millihz / 1000, scan.millihz % 1000, (unsigned)scan.line_ns, scan.lines, te_idle_start);
+	printf("display: %s command TE: %u.%03u Hz, %u ns/line, %u phase lines; DMA idle after %u; staged presentation enabled\n",
+	    thyme ? "thyme" : "UMI", scan.millihz / 1000, scan.millihz % 1000, (unsigned)scan.line_ns, scan.lines, te_idle_start);
 	return 1;
 }
 
@@ -324,9 +329,10 @@ hakios_display_scan_start(void)
 	DTEntry chosen;
 	const void *board;
 	unsigned board_size;
-	umi = SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
-	    SecureDTGetProperty(chosen, "hakios-board", &board, &board_size) == kSuccess &&
-	    board_size == 4 && memcmp(board, "umi", 4) == 0;
+	bool has_board = SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+	    SecureDTGetProperty(chosen, "hakios-board", &board, &board_size) == kSuccess;
+	thyme = has_board && board_size == sizeof("thyme") && memcmp(board, "thyme", sizeof("thyme")) == 0;
+	umi = thyme || (has_board && board_size == sizeof("umi") && memcmp(board, "umi", sizeof("umi")) == 0);
 	gcc = gcc_map = ml_io_map(GCC_PHYS + (GCC_DISP_AHB_CBCR & ~0xfffu), 0x1000);
 	if (!gcc) return 0;
 	if (!clock_on(gcc, GCC_DISP_AHB_CBCR & 0xfffu, "display clock controller's bus")) {

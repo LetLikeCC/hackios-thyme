@@ -1,1 +1,3 @@
-bootcpu=7 cpus=7 loader_return_after=900 sb_delay=8 umi_touch=1 umi_keys=1 gpu=1 wifi=1 fb_scan=1 cpufreq=1
+# RAM boot baseline validated on this device with the system APFS staged.
+# Enable board drivers individually when testing them.
+bootcpu=7 cpus=4 fb_scan=1 umi_touch=1 gpu=1 fb_filter=0 umi_keys=1 pmic_fg=1

@@ -3887,6 +3887,36 @@ radio_space_off(void)
 	radio_space.on = false;
 }
 
+/* Restore the bank's format before its format-dependent translation registers.
+ * This also runs with other cores stopped, so it must not log or take a lock. */
+static void
+radio_space_restore_context(void)
+{
+	wr(apps_smmu_context.base + SMMU_CB_SCTLR, 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+	wr(apps_smmu_second.base + SMMU_CBA2R(radio_space.context), umi_saved_smmu.cba2r);
+	wr(apps_smmu_second.base + SMMU_CBAR(radio_space.context), umi_saved_smmu.cbar);
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (unsigned i = 1; i < sizeof(umi_saved_smmu.saved) / sizeof(umi_saved_smmu.saved[0]); i++) {
+		wr(apps_smmu_context.base + umi_saved_smmu.offsets[i], umi_saved_smmu.saved[i]);
+	}
+	wr(apps_smmu_context.base + SMMU_CB_SCTLR, umi_saved_smmu.saved[0]);
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool
+radio_space_restore_matches(struct block *block, uint32_t offset, uint32_t expected)
+{
+	uint32_t actual = rd(block->base + offset);
+
+	if (actual == expected) {
+		return true;
+	}
+	printf("UMI Wi-Fi: SMMU restore mismatch %s offset %#x: saved %#x, read %#x\n",
+	    block->name, offset, expected, actual);
+	return false;
+}
+
 /* Called only with PCIe clocks on and endpoint bus mastering disabled.
  * Install an empty translation context, verify it, optionally run a protected
  * action, then restore every saved configuration register. The action must
@@ -3936,22 +3966,30 @@ hakios_wifi_umi_smmu_run(int (*action)(void *), void *context)
 	radio_space_off();
 	/* Restore the inactive context, with SCTLR last. Also handles a failed
 	 * installation that stopped before radio_space.on became true. */
-	put(&apps_smmu_context, "sctlr restore off", SMMU_CB_SCTLR, 0);
-	for (unsigned i = 1; i < sizeof(saved) / sizeof(saved[0]); i++)
-		put(&apps_smmu_context, "context restore", offsets[i], saved[i]);
-	put(&apps_smmu_second, "cbar restore", SMMU_CBAR(radio_space.context), cbar);
-	put(&apps_smmu_second, "cba2r restore", SMMU_CBA2R(radio_space.context), cba2r);
-	put(&apps_smmu_context, "sctlr restore", SMMU_CB_SCTLR, saved[0]);
-	bool restored = rd(apps_smmu.base + SMMU_SMR(radio_space.match)) == radio_space.old_smr &&
-	    rd(apps_smmu.base + SMMU_S2CR(radio_space.match)) == radio_space.old_s2cr &&
-	    rd(apps_smmu_second.base + SMMU_CBAR(radio_space.context)) == cbar &&
-	    rd(apps_smmu_second.base + SMMU_CBA2R(radio_space.context)) == cba2r;
-	for (unsigned i = 0; i < sizeof(saved) / sizeof(saved[0]); i++)
-		restored &= rd(apps_smmu_context.base + offsets[i]) == saved[i];
-	printf("UMI Wi-Fi: %s SMMU context accepted=%d restored=%d stream=%#x\n",
-	    action ? "protected DMA" : "empty", accepted, restored, RADIO_STREAM);
-	if (accepted && restored && !action) error = 0;
-	if (!restored) error = EIO;
+	radio_space_restore_context();
+	bool restored = radio_space_restore_matches(&apps_smmu, SMMU_SMR(radio_space.match), radio_space.old_smr);
+	restored &= radio_space_restore_matches(&apps_smmu, SMMU_S2CR(radio_space.match), radio_space.old_s2cr);
+	restored &= radio_space_restore_matches(&apps_smmu_second, SMMU_CBA2R(radio_space.context), cba2r);
+	for (unsigned i = 0; i < sizeof(saved) / sizeof(saved[0]); i++) {
+		restored &= radio_space_restore_matches(&apps_smmu_context, offsets[i], saved[i]);
+	}
+	uint32_t actual_cbar = rd(apps_smmu_second.base + SMMU_CBAR(radio_space.context));
+	bool cbar_restored = actual_cbar == cbar;
+	/* The Mi 10S can retain the installed CBAR after we detach its stream.
+	 * As with an unused bank in Linux, the bank can stay disabled. Require the
+	 * invalid stream match, fault routing, disabled SCTLR and all other
+	 * saved registers to read back exactly before accepting this state. */
+	bool cbar_retained = accepted && restored && cbar == 0 &&
+	    actual_cbar == SMMU_CBAR_STAGE_1 && !(radio_space.old_smr & (1u << 31)) &&
+	    (radio_space.old_s2cr & 0x30000) == 0x20000 && !(saved[0] & 1);
+	bool detached = restored && (cbar_restored || cbar_retained);
+	if (!cbar_restored) {
+		printf("UMI Wi-Fi: SMMU CBAR saved %#x, read %#x\n", cbar, actual_cbar);
+	}
+	printf("UMI Wi-Fi: %s SMMU context accepted=%d detached=%d restored=%d cbar_retained=%d stream=%#x\n",
+	    action ? "protected DMA" : "empty", accepted, detached, restored && cbar_restored, cbar_retained, RADIO_STREAM);
+	if (accepted && detached && !action) error = 0;
+	if (!detached) error = EIO;
 	umi_saved_smmu.valid = false;
 out:
 	radio_space.found = false;
@@ -3968,14 +4006,7 @@ hakios_wifi_umi_smmu_quiesce(void)
 	if (!umi_smmu_client || !umi_saved_smmu.valid) return;
 	wr(apps_smmu.base + SMMU_SMR(radio_space.match), radio_space.old_smr);
 	wr(apps_smmu.base + SMMU_S2CR(radio_space.match), radio_space.old_s2cr);
-	wr(apps_smmu_context.base + SMMU_CB_SCTLR, 0);
-	__asm__ volatile("dsb sy" ::: "memory");
-	for (unsigned i = 1; i < 9; i++)
-		wr(apps_smmu_context.base + umi_saved_smmu.offsets[i], umi_saved_smmu.saved[i]);
-	wr(apps_smmu_second.base + SMMU_CBAR(radio_space.context), umi_saved_smmu.cbar);
-	wr(apps_smmu_second.base + SMMU_CBA2R(radio_space.context), umi_saved_smmu.cba2r);
-	wr(apps_smmu_context.base + SMMU_CB_SCTLR, umi_saved_smmu.saved[0]);
-	__asm__ volatile("dsb sy" ::: "memory");
+	radio_space_restore_context();
 	radio_space.on = false;
 	umi_saved_smmu.valid = false;
 }

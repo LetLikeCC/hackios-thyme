@@ -55,7 +55,7 @@ if TARGET != 'redwood':
     if TARGET == 'umi':
         result = subprocess.run(['dtc', '-I', 'dtb', '-O', 'dts', dtb_path],
                                 capture_output=True, text=True)
-        if result.returncode or 'model = "Qualcomm Technologies, Inc. xiaomi umi";' not in result.stdout:
+        if result.returncode or ('model = "Qualcomm Technologies, Inc. xiaomi umi";' not in result.stdout and 'model = "Qualcomm Technologies, Inc. xiaomi thyme";' not in result.stdout):
             sys.exit('umi: DTB is not the supplied Xiaomi Mi 10 device tree')
     # Build a shim for the supplied FD, independently of a Mu-Silicium checkout.
     # The user-supplied UEFI must implement the XNUP loader hook and reserve its RAM.

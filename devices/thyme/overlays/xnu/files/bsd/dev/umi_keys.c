@@ -188,7 +188,8 @@ umi_keys_init(void)
 	}
 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
 	    SecureDTGetProperty(chosen, "hakios-board", &board, &size) != kSuccess ||
-	    size != 4 || memcmp(board, "umi", 4) != 0) {
+	    !((size == sizeof("umi") && memcmp(board, "umi", sizeof("umi")) == 0) ||
+	    (size == sizeof("thyme") && memcmp(board, "thyme", sizeof("thyme")) == 0))) {
 		hakios_tl("UMI keys: board mismatch; driver not started\n");
 		return;
 	}

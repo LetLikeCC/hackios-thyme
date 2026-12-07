@@ -11,6 +11,8 @@
 #                      JOBS="..."   labels of the stock iOS launchd jobs to load (default: IOS_JOBS)
 #                      REST=1       ... and the rest of them, started only when asked for (see mkjobs.py)
 #                      WIFID=0      without wifid, iOS's Wi-Fi daemon, which is in by default (see below)
+#                      BT_AUDIO_HAL=<dir> with BLUETOOTH=1, the stock BTAudioHALPlugin.driver
+#                                   from the matching iOS image
 #                      OSLOG="..."  labels of the jobs whose os_log output goes to the console ("all": every
 #                                   one of JOBS; default: only the window server, which says little)
 #                      INJECT="..." the programs started with a library of ours, "LIBRARY NAME..." per line
@@ -123,6 +125,16 @@ IOS_JOBS=${JOBS-"
 [ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
 # UMI's optional QCA6390 H4 endpoint is enabled in XNU with umi_bt=1.
 [ "${BLUETOOTH-0}" != 1 ] || IOS_JOBS="$IOS_JOBS com.apple.bluetoothd com.apple.BlueTool"
+bt_audio=0
+if [ -n "${BT_AUDIO_HAL:-}" ]; then
+	if [ "${BLUETOOTH-0}" != 1 ] || [ ! -f "$BT_AUDIO_HAL/Info.plist" ] ||
+	   [ ! -x "$BT_AUDIO_HAL/BTAudioHALPlugin" ]; then
+		echo "build.sh: BT_AUDIO_HAL requires BLUETOOTH=1 and a complete BTAudioHALPlugin.driver" >&2
+		exit 1
+	fi
+	bt_audio=1
+	IOS_JOBS="$IOS_JOBS com.apple.BTServer.le com.apple.BTServer.avrcp com.apple.BTServer.map com.apple.BTServer.pbap com.apple.bluetoothuserd"
+fi
 # AudioSession and CoreHaptics need mediaserverd; its AVAudioSession setup waits for NanoRegistry's
 # paired-device Mach service. Keep both jobs in every image so the server and its clients can start.
 IOS_JOBS="$IOS_JOBS com.apple.mediaserverd com.apple.nanoregistryd"
@@ -554,6 +566,9 @@ for f in extensions.plist extensions.plist.sig; do
 	[ -f $IOS/rootfs/System/Library/xpc/$f ] && cp $IOS/rootfs/System/Library/xpc/$f root/xpc/
 done
 [ -d root/lib/HakiosAudio.driver ] && ln -s /redwood/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
+if [ "$bt_audio" = 1 ]; then
+	cp -a "$BT_AUDIO_HAL" root/hal/BTAudioHALPlugin.driver
+fi
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (bsd/dev/hakios.image.c)
 python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
@@ -637,9 +652,11 @@ if [ -n "$FLASHBOOT" ] && [ -f $CACHE/dyld_shared_cache_arm64 ]; then
 fi
 
 # --- the system image -----------------------------------------------------------------------------
+last_bt_audio=$(cat system.apfs.bt-audio 2>/dev/null || printf 0)
 if [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	{ [ ! -f system.apfs ] || [ obj/stage0 -nt system.apfs ] || [ $IOS/system.manifest -nt system.apfs ] ||
-	  [ $IOS/cryptex -nt system.apfs ] || [ $IOS/cryptex-app -nt system.apfs ] || [ -n "$SYSTEM" ]; }; then
+	  [ $IOS/cryptex -nt system.apfs ] || [ $IOS/cryptex-app -nt system.apfs ] ||
+	  [ "$last_bt_audio" != "$bt_audio" ] || [ -n "$SYSTEM" ]; }; then
 	# what sysimage/select-system.py has chosen since sysimage/rootfs was extracted is not in it, and would not be
 	# in the image either (so it was once with the audio plug-ins and the system's sounds: iOS found no
 	# speaker and played nothing, though our device was there and the kernel's side worked)
@@ -711,9 +728,14 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 		done
 		echo "  the package manager's prefix: $(du -sh sysroot/jb | cut -f1) as /jb (init puts it at /var/jb)"
 	fi
-	# our audio device, where the audio server looks for such plug-ins (and for no others: Apple's are left out)
-	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
-	ln -s /redwood/lib/HakiosAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver
+	# Publish the audio HAL bundles where mediaserverd looks for them in a RAM boot.
+	hal=sysroot/System/Library/Audio/Plug-Ins/HAL
+	mkdir -p "$hal"
+	ln -s /redwood/lib/HakiosAudio.driver "$hal/HakiosAudio.driver"
+	if [ "$bt_audio" = 1 ] && [ ! -e "$hal/BTAudioHALPlugin.driver" ] &&
+	   [ ! -L "$hal/BTAudioHALPlugin.driver" ]; then
+		ln -s /redwood/hal/BTAudioHALPlugin.driver "$hal/BTAudioHALPlugin.driver"
+	fi
 	# the OS cryptex: on a device a separate volume grafted at /System/Cryptexes/OS. It holds the dyld
 	# shared cache (dyld looks there first) and a few libraries and resources outside the cache.
 	mkdir -p sysroot/System/Cryptexes
@@ -730,7 +752,8 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	done
 	# zlib where it saves room, as Apple keeps the root (a small file whole in its attribute): 5.4 GB of
 	# files in 2.5 GB, what fits into the phone's RAM beside iOS
-	python3 ../tools/apfs/mkapfs.py -z -o system.apfs System=sysroot,manifest=$IOS/system.manifest | tail -1
+	(set -o pipefail; python3 ../tools/apfs/mkapfs.py -z -o system.apfs System=sysroot,manifest=$IOS/system.manifest | tail -1)
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh system.apfs System=sysroot,manifest=$IOS/system.manifest
+	printf '%s\n' "$bt_audio" > system.apfs.bt-audio
 	rm -rf sysroot
 fi

@@ -272,9 +272,12 @@ for label in labels:
     # device tree, which the loader's tree does not have yet
     job.pop('_LimitLoadToDeviceTree', None)
     if label == 'com.apple.bluetoothd' and os.environ.get('BLUETOOTH') == '1':
+        speed = os.environ.get('BT_BAUDRATE', '115200')
+        if speed not in ('115200', '3000000'):
+            raise SystemExit('mkjobs.py: BT_BAUDRATE must be 115200 or 3000000')
         job.setdefault('EnvironmentVariables', {}).update(
-            BT_HCI_TRANSPORT='H4:POSIX:com.hakios.bluetooth,115200',
-            BT_BAUDRATE='115200')
+            BT_HCI_TRANSPORT=f'H4:POSIX:com.hakios.bluetooth,{speed}',
+            BT_BAUDRATE=speed)
     if label == 'com.apple.BlueTool' and os.environ.get('BLUETOOTH') == '1':
         job.pop('Program', None)
         job['Label'] = 'com.hakios.bluetool'
