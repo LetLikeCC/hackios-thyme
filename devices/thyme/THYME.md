@@ -409,8 +409,42 @@ across `flags=0x7b`:
 On timer return (`result: returned 1441823 0`), `hakios_slpi_stop()` shut down
 the SLPI via TrustZone cleanly, and ADB confirmed Android recovery (`thyme`,
 `sys.boot_completed=1`). Logs are `logs/thyme-20261208/thyme-slpi-bringup-v2.*`.
-Wiring the `kern.hakios.sensor_state` snapshot into `backboardd` HID remains
-for end-to-end userland verification.
+
+### `backboardd` HID sensor bridge (2026-12-08)
+
+`overlays/userland/src/inject.c` adds `sensor_thread()` to `libhakios.dylib`
+inside `backboardd`, polling `kern.hakios.sensor_state` (version 3) at 50 Hz
+and exposing Apple vendor-defined virtual IOHID services (`0xff00`):
+accelerometer (`0x0003`), ambient light (`0x0004`), magnetometer (`0x0006`,
+with `ReportInterval = 20000` and `e2e17c5c` static hard-iron bias zeroing),
+gyroscope (`0x0009`), and proximity (`0x000c`).
+
+Two five-core full-desktop RAM runs (`out/thyme/slpi-hid.path`, `libhakios.dylib`
+`52f3fdb7...`, `root-slpi-hid.apfs` `1e0c7b4f...`, `cpus=5`, `slpi=1`,
+`cpufreq_startup_khz=905000`) verified the full kernel → `backboardd` →
+external iOS client pipeline:
+- **Run 1 (`thyme-slpi-hid.*`, `thermal_stop=60`)**: `backboardd` opened all
+  four active virtual HID services (`HakiOS accelerometer`, `gyroscope`,
+  `magnetometer`, `ambient_light`), dispatched live samples with `ok=1`
+  (`g=(-0.031, -0.012, -0.998)`, `dps=(0.401, -0.057, -0.057)`,
+  `uT=(-69.84, -24.96, 1.51)` with `norm=152.6 uT` bias zeroing active,
+  `als lux=2..7`, `barometer=989.56 hPa`), and `backboardd [OrientationDevice]`
+  bound to the virtual accelerometer (`setInterruptEventThresholds:1.9`,
+  replacing the earlier `missing accel HID service plugin` message).
+- **Run 2 (`thyme-slpi-hid-v2.*`, 140 s, `cpufreq_startup=120`, `thermal_stop=70`)**:
+  an independent external iOS client (`hid_sensor_probe`, PID 24) connected via
+  `IOHIDEventSystemClientCreateWithType(3)` matching `PrimaryUsagePage = 0xff00`
+  and received live HID events routed through `backboardd` over a 25 s window:
+  **470** accelerometer, **469** gyroscope, **989** compass/magnetometer, and
+  **67** ALS events (`other=0`). Peak sampled temperature stayed nominal
+  (`44.9 °C` at 1 min, `51.9 °C` at 2 min, 0 throttle steps), the kernel exited
+  cleanly on timer (`result: returned 1441823 0`) with TrustZone SLPI shutdown,
+  and ADB confirmed Android recovery (`thyme`, `sys.boot_completed=1`).
+  Note: after `OrientationDevice` applied `setInterruptEventThresholds:1.9`
+  while stationary, `compass` and `als` continued streaming while `accel`/`gyro`
+  paused on the desk (matching the missing `ReportInterval` property on those
+  two services and/or stationary interrupt thresholding — worth testing with
+  physical tilt/rotation and `ReportInterval` on accel/gyro next).
 
 ## QCA6390 Bluetooth
 
