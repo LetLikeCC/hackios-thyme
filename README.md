@@ -1,66 +1,57 @@
 # HackiOS on Xiaomi Mi 10S (`thyme`)
 
-A device package that adds the Xiaomi Mi 10S (M2102J2SC, SM8250-AC / SD870, Adreno 650) to
-the HackiOS XNU tree — the project that boots Apple's open-source XNU kernel
-(`xnu-8796.121.2`, the kernel of iOS 16.5) on Android phone hardware and runs the unmodified
-iOS 16.5 user space on top of it.
+**English** | [简体中文](README.zh-CN.md)
+
+A device package that adds the **Xiaomi Mi 10S** (`thyme`, M2102J2SC, Snapdragon 870 / SM8250-AC, Adreno 650) to the HackiOS XNU tree — booting Apple's open-source XNU kernel (`xnu-8796.121.2`, iOS 16.5) on Android hardware and running unmodified iOS 16.5 (20F66) user space in **RAM-only** sessions over USB.
+
+> **Branch note**: `thyme-local` (default) carries the active bring-up and real-hardware verification work on Mi 10S; `main` preserves the upstream `azzlantern/hackios-thyme` baseline (`be4e3ed`).
 
 ## Status
 
-Experimental research software, verified on **one** phone in RAM sessions. It is not a ROM
-and not a daily driver.
+Experimental research software, verified on a real Xiaomi Mi 10S in **RAM-only** USB sessions (`fastboot boot` + `xl ramdisk`, no flash writes) with clean return to stock Android. It is **not** a flashable ROM and **not** a daily driver.
 
-| Milestone | Evidence |
+| Subsystem | Hardware-Verified Status (Mi 10S `thyme`) |
 |---|---|
-| UEFI + loader | `xnuloader v0.5 / display 1080x2340 at 9c000000` |
-| XNU | Darwin 22.5.0, 7 cores via PSCI, `bsd_init` complete |
-| iOS 16.5 SpringBoard | `finished startup after 12.30s`, 137 processes |
-| Touch | `UMI FTS: poll=24375 events=2211 errors=0 irq=1` |
-| GPU | `THE GPU STAYS ON`, GMU 587 MHz, `Mesa 25.0.7; FD650` |
-| Wi-Fi | PCIe → amss20 → QMI → radio registered, networks visible in Settings |
+| RAM Boot & Recovery | UEFI + `xnuloader` → XNU (Darwin 22.5.0) on **4 cores** and **5 cores** (`cpus=5`, physical cores 3–7) → iOS 16.5 SpringBoard; timer and thermal orderly return + ADB-verified recovery back to stock Android |
+| Display, Touch & GPU | 1080×2340 panel (`0x9c000000`), ST FTS multitouch, Adreno 650 (`Mesa 25.0.7; FD650`, zap window `0x8c41a000`), ~37.7 fps in Home Screen edit animation (`fb_filter=0`) |
+| Keys, Battery & Thermal | PM8150 power & volume keys; PM8150B FG Gen4 battery telemetry; all **25/25** TSENS zones valid; controlled passive throttling (`thermal_passive=52/55`) and orderly thermal stop verified |
+| CPUFreq & EPSS Calibration | Full-range EPSS hardware cycle calibration (`614.4–2841.6 MHz`, steady-state error ≤ ±0.8 ppm) + DVFS boost-threshold tuning; verified Silver `row 0` hardware floor (`403.2 MHz`) and 4-big-core Prime clamp (`2841.6 MHz`) |
+| Wi-Fi & LAN Debug | QCA6390 PCIe/ath11k scan, WPA2-PSK association, IPv4, HTTPS 200, clean Wi-Fi stop; public-key SSH & SFTP over LAN |
+| Bluetooth | QCA6390 3 Mbaud H4 transport, BlueTool bring-up, A2DP short audio playback verified with UI remaining responsive |
+| SLPI Sensors & HID Bridge | Hexagon SLPI DSP (`pil_slpi_region@88c00000`, TrustZone PIL start & clean shutdown), GLINK/QRTR/FastRPC, 73 SNS QMI responses (0 errors); live accelerometer, gyroscope, magnetometer, front/rear ALS, and barometer; `backboardd` virtual HID services (`overlays/userland/src/inject.c`) verified end-to-end with external iOS `IOHIDEventSystemClient` receiving live ACCEL / GYRO / COMPASS / ALS events |
 
-Not working, in order of how much they matter:
+### Not Yet Working / Pending Verification
 
-- **Charging** under the ported kernel: the phone only discharges, so a session ends with the
-  battery. This is the blocker between this port and anything daily.
-- **Android recovery** is not established, and the loader can only write its diagnostic log to
-  `logdump`. There is no path back from a wrong write to the phone's storage.
-- **Bluetooth**: QCA6390's BT half is on SLIMbus, where upstream has nothing to build on. The
-  reconnaissance (hardware, DT nodes, references) is in `docs/thyme-port-plan.md`.
-- **The GPU is not handed back**: rendering works (row above), but after a run the GPU and
-  TrustZone keep their state and the loader has no reset for it, so the *next* run hangs in
-  the GPU steps and needs a cold boot (power key 10–15 s) to clear it. The Mi 10 Ultra port
-  met the same wall.
+- **Charging control**: battery telemetry works (PM8150B FG Gen4), while active charging policy remains with existing firmware.
+- **Native iOS USB services** (`usbmuxd` / `lockdown`): planned next; USB loader logs and LAN SSH currently provide host diagnostics.
+- **Camera, cellular, GNSS, standby & higher core counts (`cpus=6/7`)**: pending per-subsystem verification on this device.
+- **GPU cold-reset caveat**: after a GPU session, TrustZone/GPU state may require a reboot before another GPU-enabled run.
 
 ## Acknowledgements
 
-- **OOSEX GANG** — the HackiOS project this is built on: the XNU patches, the EFI loader, the
-  UEFI port and the Wi-Fi compatibility layer ([upstream](https://github.com/oosexgang/hackios-xnu-kernel)).
-- **JopangJovan** — `hackios-xnu-kernel-umi` / `hackios-xnu-userland-umi`, the Mi 10 device
-  package the driver overlay here is derived from (ST FTS touch, Adreno 650, rpmh, display).
-- **DBC1349** — the Mi 10 Ultra (`cas`) port, the first kona phone where touch, GPU and Wi-Fi
-  worked on this code base.
-- **chenbiwei520-alt** — the Mi 10S bring-up of 2026-10-25 (M1–M6 in one day), whose archive
-  supplied the device tree, the zap-window correction and the verified command line;
-  `docs/thyme-port-*.md` are that archive's notes.
-- **Project Silicium** — Mu-Silicium, the EDK2 UEFI port the boot image is built from.
+- **OOSEX GANG** — the HackiOS project this is built on: XNU patches, EFI loader, UEFI port, and Wi-Fi compatibility layer ([upstream](https://github.com/oosexgang/hackios-xnu-kernel)).
+- **JopangJovan** — `hackios-xnu-kernel-umi` / `hackios-xnu-userland-umi`, the Mi 10 (`umi`) device package that this driver overlay derives from (ST FTS touch, Adreno 650, RPMh, display).
+- **azzlantern** — `azzlantern/hackios-thyme`, the upstream Mi 10S device package baseline (`be4e3ed`).
+- **printlndarling** — `printlndarling/hakios-thyme`, whose Mi 10S SLPI sensor DSP driver (`hakios.thyme_slpi.c`), `backboardd` HID bridge design, and DVFS threshold tuning informed this port.
+- **DBC1349** — the Mi 10 Ultra (`cas`) port, the first kona phone where touch, GPU, and Wi-Fi worked on this code base.
+- **chenbiwei520-alt** — the Mi 10S bring-up of 2026-10-25 (M1–M6), whose archive supplied the device tree, zap-window correction, and early command line (`docs/thyme-port-*.md`).
+- **Project Silicium** — Mu-Silicium, the EDK2 UEFI port used to build the boot image.
 
 ## Layout
 
-| Path | What |
+| Path | Description |
 |---|---|
-| `devices/thyme/` | the port: device tree, driver overlay, loader source, UEFI package, build scripts. Start at [devices/thyme/THYME.md](devices/thyme/THYME.md) |
-| `docs/thyme-port-plan.md` | the porting plan (Chinese) |
-| `docs/thyme-port-summary.md` | the result on hardware, milestone by milestone (Chinese) |
-| `legacy/` | the first attempt (2026-10-24): an overlay on the older HackiOS tree with its own ST FTS driver. Superseded by `devices/thyme/`; kept for its measurements and its SM8250 UEFI artifacts |
-| `AGENTS.md` | conventions for contributors and coding agents: the facts not to "fix", the commands, and what cannot be checked without a phone |
+| `devices/thyme/` | Device package: driver overlays (`overlays/xnu`, `overlays/userland`, `overlays/wifi`), EFI loader source (`loader/`), build & staging scripts, and full hardware notes in [devices/thyme/THYME.md](devices/thyme/THYME.md) |
+| `docs/thyme-port-plan.md` | Early Mi 10S porting plan (Chinese) |
+| `docs/thyme-port-summary.md` | Initial M1–M6 hardware bring-up summary (Chinese) |
+| `legacy/` | First bring-up archive (2026-10-24); superseded by `devices/thyme/`, kept for measurements and SM8250 UEFI artifacts |
+| `AGENTS.md` | Conventions for contributors and coding agents |
 
-This repository is a **device package, not a kernel tree**: `devices/thyme` is applied onto a
-checkout of the HackiOS tree (see Build). It does not build on its own.
+This repository is a **device package, not a standalone kernel tree**: `devices/thyme` is applied onto a checkout of the HackiOS XNU workspace (`hackios-xnu-kernel-umi`).
 
-## Build
+## Build & Run (RAM-only)
 
-Point `THYME_ROOT` at the HackiOS checkout:
+Point `THYME_ROOT` at your HackiOS XNU checkout:
 
 ```sh
 cd devices/thyme
@@ -68,40 +59,24 @@ THYME_ROOT=/path/to/hackios-xnu-kernel-umi ./build-loader.sh
 THYME_ROOT=/path/to/hackios-xnu-kernel-umi ./build-kernel.sh
 THYME_ROOT=/path/to/hackios-xnu-kernel-umi DEVICE=umi ./build-userland.sh
 THYME_ROOT=/path/to/hackios-xnu-kernel-umi ./build-wifi.sh
-THYME_ROOT=/path/to/hackios-xnu-kernel-umi ./run.sh
+THYME_ROOT=/path/to/hackios-xnu-kernel-umi ./run.sh enter
+THYME_ROOT=/path/to/hackios-xnu-kernel-umi ./run.sh ramdisk /path/to/system.apfs
+THYME_ROOT=/path/to/hackios-xnu-kernel-umi XL_SECS=180 ./run.sh run
 ```
 
-The prebuilt kernel in the tree has no touch driver, so the kernel has to be built. The Wi-Fi
-firmware is gated on `DEVICE=umi` in the userland build. Add `wifi_mac=<address>` to
-`devices/thyme/boot.args` (from HyperOS: `/sys/class/net/wlan0/address`), or the scan comes
-back empty.
+Notes:
+- Place your own Mi 10S `device-tree.dtb` at `devices/thyme/prebuilt/device-tree.dtb` (not tracked in Git).
+- For Wi-Fi (`wifi=1`), pass `wifi_mac=<address>` from stock Android/HyperOS (`/sys/class/net/wlan0/address`).
+- For SLPI sensors (`slpi=1`), extract your phone's signed `slpi.mdt`/`slpi.b00..b20` and vendor sensor configs into `fw/slpi.*` and `fw/sensors/*` inside the companion APFS image.
+- Detailed boot arguments, hardware measurements, and troubleshooting traps are documented in [devices/thyme/THYME.md](devices/thyme/THYME.md).
 
 ## Safety
 
-The loader keeps everything in RAM and the only write it makes is its diagnostic log; the
-system image is uploaded again after every reboot. Keep it that way unless you have a way to
-restore the partitions you are about to write — `fastboot fetch` does not work on this phone
-and the recovery path out of a wiped partition is unknown. The full list of traps that cost
-time on hardware is in `devices/thyme/THYME.md`.
-
-## Provenance
-
-The port follows the Mi 10 (`umi`) port: same SoC family, same ST FTS touch controller and
-pins, same Adreno 650, same panel geometry. The device tree and the verified command line
-come from the 2026-10-25 bring-up (the `thyme-port` archive, summarised in
-`docs/thyme-port-summary.md`); the driver code is the Mi 10 port's.
+All bring-up and tests run strictly in **RAM** (`fastboot boot` + `xl ramdisk`); the system image is re-uploaded over USB after each reboot and no Android flash partitions are modified. Keep sessions RAM-only unless you have a verified full-partition backup and restore path.
 
 ## Licenses
 
-- No iOS files are in this repository. `ios165/fetch.sh` in the tree this package is applied
-  to downloads the iOS 16.5 IPSW from Apple's CDN.
-- The XNU changes are a derivative work of XNU and are distributed under APSL 2.0, like XNU;
-  `LICENSE` is that license. Everything this repository adds — scripts, documents, `AGENTS.md`
-  — is under the same license unless a file says otherwise.
-- `legacy/prebuilt/uefi_sm8250/` holds the SM8250 UEFI and BootShim used by the first
-  attempt, with the upstream notice and local hashes; see its `README.md` before
-  redistributing.
-- Neither `legacy/` nor `devices/thyme/` contains Apple or vendor firmware: the phone's own
-  firmware is taken from the phone it runs on.
-- HackiOS is an independent research project; it is not affiliated with, authorised or
-  endorsed by Apple Inc. iOS, iPhone and Apple are trademarks of Apple Inc.
+- **No Apple/iOS files or proprietary vendor firmware blobs are included in this repository.** `ios165/fetch.sh` in the parent HackiOS tree downloads iOS 16.5 directly from Apple's CDN; vendor firmware (`a650_*`, QCA6390, SLPI, sensor configs) is extracted from the user's own device.
+- XNU modifications are a derivative work of XNU and distributed under **APSL 2.0** (see [LICENSE](LICENSE)). Scripts and documentation added by this repository follow the same license unless noted otherwise.
+- `legacy/prebuilt/uefi_sm8250/` retains upstream notices and hashes; review its `README.md` before redistributing.
+- HackiOS is an independent research project and is not affiliated with, authorized, or endorsed by Apple Inc. iOS, iPhone, and Apple are trademarks of Apple Inc.
