@@ -2699,10 +2699,10 @@ static int starts_with(const char *s, const char *prefix);
 static const char *const thyme_boot_args[] = {
 	"-v", "debug=", "keepsyms=", "serial=", "systrace=", "epoch=",
 	"cpus=", "bootcpu=", "loader_return_after=", "sb_delay=",
-	"umi_touch=", "umi_keys=", "umifts_scan=", "thyme=",
-	"cpufreq=", "fb_scan=", "fb_filter=", "fb_threads=", "gpu=", "metal=",
+	"umi_touch=", "umi_keys=", "umifts_scan=", "thyme=", "pmic_fg=",
+	"cpufreq=", "cpufreq_dvfs=", "cpufreq_cycles=", "cpufreq_startup=", "cpufreq_startup_khz=", "thermal=", "thermal_passive=", "thermal_stop=", "fb_scan=", "fb_filter=", "fb_threads=", "gpu=", "metal=",
 	"adreno=", "adreno_pause=", "adreno_fine=", "adreno_return=",
-	"wifi=", "wifi_mac=", "bootargs_loose=",
+	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "bootargs_loose=",
 };
 
 /* A decimal number in [lo, hi]; no sign, no spaces, nothing else. */
@@ -2763,7 +2763,11 @@ static int
 thyme_bootargs_ok(const struct payload_info *pi)
 {
 	int have_cpus = 0, have_bootcpu = 0, have_gpu = 0, have_wifi = 0, have_mac = 0;
-	int gpu = 0, metal = 0, loose = 0;
+	int gpu = 0, metal = 0, loose = 0, have_bt = 0, have_bt_probe = 0, have_bt_baud = 0;
+	int have_thermal = 0, thermal_disabled = 0, have_thermal_passive = 0, have_thermal_stop = 0;
+	int have_slpi = 0, have_slpi_step = 0, have_slpi_keep = 0, have_sns = 0;
+	int have_cycles = 0;
+	int have_cpufreq = 0, have_dvfs = 0, have_startup = 0, have_startup_khz = 0;
 
 	for (const char *c = pi->cmdline; *c;) {
 		while (*c == ' ') {
@@ -2832,6 +2836,49 @@ thyme_bootargs_ok(const struct payload_info *pi)
 				return 0;
 			}
 			have_bootcpu = 1;
+		} else if (starts_with(c, "cpufreq_cycles=")) {
+			if (have_cycles || !arg_is(v, end, "1")) {
+				print("thyme: cpufreq_cycles= takes one value 1\n");
+				return 0;
+			}
+			have_cycles = 1;
+		} else if (starts_with(c, "cpufreq_dvfs=")) {
+			if (have_dvfs || !arg_is(v, end, "1")) {
+				print("thyme: cpufreq_dvfs= takes one value 1\n");
+				return 0;
+			}
+			have_dvfs = 1;
+		} else if (starts_with(c, "cpufreq_startup=")) {
+			if (have_startup || !arg_number(v, end, 1, 600)) {
+				print("thyme: cpufreq_startup= takes one value 1..600\n");
+				return 0;
+			}
+			have_startup = 1;
+		} else if (starts_with(c, "cpufreq_startup_khz=")) {
+			if (have_startup_khz || !arg_number(v, end, 600000, 1200000)) {
+				print("thyme: cpufreq_startup_khz= takes one value 600000..1200000\n");
+				return 0;
+			}
+			have_startup_khz = 1;
+		} else if (starts_with(c, "thermal=")) {
+			if (have_thermal || !arg_number(v, end, 0, 2)) {
+				print("thyme: thermal= takes one value 0..2\n");
+				return 0;
+			}
+			have_thermal = 1;
+			thermal_disabled = !arg_number(v, end, 1, 2);
+		} else if (starts_with(c, "thermal_passive=")) {
+			if (have_thermal_passive || !arg_number(v, end, 40, 95)) {
+				print("thyme: thermal_passive= takes one value in Celsius (40..95)\n");
+				return 0;
+			}
+			have_thermal_passive = 1;
+		} else if (starts_with(c, "thermal_stop=")) {
+			if (have_thermal_stop || !arg_number(v, end, 30, 105)) {
+				print("thyme: thermal_stop= takes one value in Celsius (30..105)\n");
+				return 0;
+			}
+			have_thermal_stop = 1;
 		} else if (starts_with(c, "loader_return_after=")) {
 			if (!arg_number(v, end, 0, 86400)) {
 				print("thyme: loader_return_after= takes seconds (0..86400)\n");
@@ -2843,13 +2890,17 @@ thyme_bootargs_ok(const struct payload_info *pi)
 				print("thyme: %s takes a number, no sign or unit\n", tok);
 				return 0;
 			}
-		} else if (starts_with(c, "umi_touch=") || starts_with(c, "umi_keys=") || starts_with(c, "cpufreq=") ||
+		} else if (starts_with(c, "umi_touch=") || starts_with(c, "umi_keys=") ||
+			   starts_with(c, "pmic_fg=") || starts_with(c, "cpufreq=") ||
 			   starts_with(c, "fb_scan=") || starts_with(c, "thyme=") || starts_with(c, "gpu=") ||
 			   starts_with(c, "metal=") || starts_with(c, "wifi=") || starts_with(c, "adreno_fine=") ||
 			   starts_with(c, "adreno_return=")) {
 			if (!arg_is(v, end, "1")) {
 				print("thyme: %s takes 1\n", tok);
 				return 0;
+			}
+			if (starts_with(c, "cpufreq=")) {
+				have_cpufreq = 1;
 			}
 			if (starts_with(c, "gpu=")) {
 				if (have_gpu) {
@@ -2869,6 +2920,48 @@ thyme_bootargs_ok(const struct payload_info *pi)
 				}
 				have_wifi = 1;
 			}
+		} else if (starts_with(c, "slpi=")) {
+			if (have_slpi || !arg_is(v, end, "1")) {
+				print("thyme: slpi= takes one value 1\n");
+				return 0;
+			}
+			have_slpi = 1;
+		} else if (starts_with(c, "slpi_step=")) {
+			if (have_slpi_step || !arg_number(v, end, 1, 10)) {
+				print("thyme: slpi_step= takes one value 1..10\n");
+				return 0;
+			}
+			have_slpi_step = 1;
+		} else if (starts_with(c, "slpi_keep=")) {
+			if (have_slpi_keep || !arg_is(v, end, "1")) {
+				print("thyme: slpi_keep= takes one value 1\n");
+				return 0;
+			}
+			have_slpi_keep = 1;
+		} else if (starts_with(c, "sns=")) {
+			if (have_sns || !arg_number(v, end, 0, 1)) {
+				print("thyme: sns= takes 0 or 1\n");
+				return 0;
+			}
+			have_sns = 1;
+		} else if (starts_with(c, "umi_bt=")) {
+			if (have_bt || !arg_is(v, end, "1")) {
+				print("thyme: umi_bt= takes one value 1\n");
+				return 0;
+			}
+			have_bt = 1;
+		} else if (starts_with(c, "umi_bt_probe=")) {
+			if (have_bt_probe || !arg_number(v, end, 1, 5)) {
+				print("thyme: umi_bt_probe= takes one value 1..5\n");
+				return 0;
+			}
+			have_bt_probe = 1;
+		} else if (starts_with(c, "bt_baud=")) {
+			if (have_bt_baud || (!arg_is(v, end, "115200") && !arg_is(v, end, "3000000"))) {
+				print("thyme: bt_baud= takes one value 115200 or 3000000\n");
+				return 0;
+			}
+			have_bt_baud = 1;
 		} else if (starts_with(c, "wifi_mac=")) {
 			if (have_mac || !arg_mac(v, end)) {
 				print("thyme: wifi_mac= takes six hex pairs, like wifi_mac=02:00:00:00:00:01\n");
@@ -2878,8 +2971,32 @@ thyme_bootargs_ok(const struct payload_info *pi)
 		}
 		c = end;
 	}
+	if ((have_dvfs && !have_cpufreq) || (have_startup && !have_dvfs)) {
+		print("thyme: cpufreq_dvfs=1 requires cpufreq=1, and cpufreq_startup= requires DVFS\n");
+		return 0;
+	}
+	if (have_cycles && !have_cpufreq) {
+		print("thyme: cpufreq_cycles=1 requires cpufreq=1\n");
+		return 0;
+	}
+	if (have_startup_khz && !have_startup) {
+		print("thyme: cpufreq_startup_khz= requires cpufreq_startup=\n");
+		return 0;
+	}
+	if (thermal_disabled && (have_thermal_stop || have_thermal_passive)) {
+		print("thyme: thermal_stop= and thermal_passive= require thermal monitoring\n");
+		return 0;
+	}
 	if (metal && !gpu) {
 		print("thyme: metal=1 needs gpu=1\n");
+		return 0;
+	}
+	if (have_slpi && have_slpi_step) {
+		print("thyme: choose slpi=1 or slpi_step=\n");
+		return 0;
+	}
+	if (have_bt && have_bt_probe) {
+		print("thyme: choose umi_bt= or umi_bt_probe=\n");
 		return 0;
 	}
 	if (have_wifi && !have_mac) {
@@ -3278,6 +3395,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "#size-cells", 2);
 
 	dt_begin(&w, "chosen");
+	dt_prop_str(&w, "hakios-board", plat->name);
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", phys_base);
 	dt_prop_u64(&w, "dram-size", win_size);
