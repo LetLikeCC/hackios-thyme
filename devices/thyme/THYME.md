@@ -446,6 +446,48 @@ external iOS client pipeline:
   two services and/or stationary interrupt thresholding — worth testing with
   physical tilt/rotation and `ReportInterval` on accel/gyro next).
 
+## Native USB peripheral & `usbmux` (2026-12-09)
+
+`hakios.thyme_usb.c` and `hakios.thyme_usbmux.c` (imported from
+`printlndarling/hakios-thyme` `a5d4cc7b`) take over SM8250's DWC_usb31
+peripheral controller (`0x0a60c000`, `QSCRATCH_HS_PHY_CTRL` at `0x0a6f8810`)
+using an explicit UEFI handoff contract:
+1. Host sends `fastboot oem run-no-usb` after staging the payload.
+2. `loader.efi` checks timed secondary-core preconditions, writes
+   `/chosen/hakios-usb-handoff = 1`, runs `usb_stop_for_handoff()` (frees USB
+   transfer buffers, calls `USB->stop()`, sets `USB = NULL`), and boots XNU.
+3. XNU `hakios.thyme_usb.c` drives `QSCRATCH_HS_PHY_CTRL` VBUS session state
+   from real PM8150B telemetry exported via `hakios_battery_guard_state()` in
+   `hakios.battery.c` (`pmic_fg=1`), exposes MS OS 1.0 WinUSB descriptors
+   (`VID 0x1209 / PID 0x0001`, `DeviceInterfaceGUID={A4083620-32F7-5F01-8504-C2BEFA7DF2A7}`),
+   and runs USB 2.0 High-Speed bulk loopback (`usb_gadget=1`) or `usbmux`
+   protocol v2 + `/dev/hakios-lockdown` (`usb_gadget=2`).
+4. On return, `loader_return()` calls `hakios_thyme_usb_quiesce()` to stop
+   endpoints, clear `DCTL_RUN`, wait for `DSTS_HALTED`, mask events, and
+   restore `QSCRATCH_HS_PHY_CTRL`; `loader.efi` writes `logdump` and
+   automatically cold-reboots back to Android (`usb_handoff && USB == NULL`).
+
+Two isolated RAM runs (`out/thyme/usb-gadget.path`, `efi/loader.efi`
+`5bd9db95...`, `kernel.usb-gadget` `7cbff10f...`, full `system.apfs`,
+`pmic_fg=1`, `cpufreq_startup=120`, `thermal_stop=70`) passed on the first try
+using Windows inbox WinUSB (`tools/test-usb-bulk.ps1`) with zero third-party
+drivers:
+- **`usb_gadget=1` (90 s, `thyme-usb-gadget-loopback.*`)**: Windows enumerated
+  `HakiOS thyme USB test` (`USB\VID_1209&PID_0001`, `Status=OK`) in <1 s and
+  completed **3 rounds × 256 bidirectional High-Speed (512 B) bulk transfers**
+  (**329,886 bytes each direction**, 0 byte errors, SHA-256 verified); 1-minute
+  peak temperature `41.8 °C`; clean return (`1,441,823` bytes in `logdump`)
+  and automatic cold-reboot back to Android (`thyme`, `sys.boot_completed=1`).
+- **`usb_gadget=2` (75 s, `thyme-usb-gadget-usbmux.*`)**: Windows `test-usb-bulk.ps1 -UsbMux`
+  passed **3/3 rounds** (`usbmux=1.0 fragmented=pass combined=pass malformed_recovery=pass unserved_port=closed`);
+  1-minute peak temperature `44.6 °C`; clean return (`1,219,757` bytes in
+  `logdump`) and automatic cold-reboot back to Android (`thyme`,
+  `sys.boot_completed=1`).
+
+Next step on this stack is compiling and staging the userspace `lockdown-usb`
+daemon (`/dev/hakios-lockdown`) with `tools/usbmux-winusb.py` for full
+Lockdown pairing, syslog, screenshot, and AFC over USB.
+
 ## QCA6390 Bluetooth
 
 Add `umi_bt=1` to boot iOS with the QCA6390 Bluetooth transport. The

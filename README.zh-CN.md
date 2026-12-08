@@ -19,11 +19,12 @@
 | Wi-Fi 与局域网调试 | QCA6390 PCIe/ath11k 扫描、WPA2-PSK 入网、IPv4、HTTPS 200 与干净停机；局域网公钥 SSH / SFTP 调试畅通 |
 | 蓝牙 | QCA6390 3 Mbaud H4 通道、BlueTool 初始化与 A2DP 短音播放通过（播放后界面保持响应） |
 | SLPI 传感器与 HID 桥接 | Hexagon SLPI DSP（`pil_slpi_region@88c00000`，TrustZone PIL 启动与干净下电）、GLINK/QRTR/FastRPC、73 次 SNS QMI 响应 0 错误；加速度计、陀螺仪、磁力计、前后光感与气压计全部出真值；`backboardd` 虚拟 HID 服务（`overlays/userland/src/inject.c`）已完成端到端实测，独立外部 iOS `IOHIDEventSystemClient` 客户端实收 ACCEL / GYRO / COMPASS / ALS 实时事件 |
+| 原生 USB 与 `usbmux` | UEFI → XNU 显式 DWC_usb31 交接（`fastboot oem run-no-usb`、`hakios.thyme_usb.c` + `hakios.thyme_usbmux.c`），Windows 系统自带 WinUSB 免驱识别（`VID 0x1209 / PID 0x0001`），实测通过 USB 2.0 高速 512B 双向 Bulk 环回（`usb_gadget=1`，768 次传输 / 329 KB 零错误）与 `usbmux` v2 协议握手（`usb_gadget=2`，分片/合包/异常恢复全通过），退出时干净停机并自动重启恢复 Android |
 
 ### 尚未完成 / 待验证项
 
 - **充电控制**：PM8150B FG Gen4 电池电量与温度遥测已打通，主动充放电策略仍由既有固件接管。
-- **iOS 原生 USB 调试服务**（`usbmuxd` / `lockdown`）：列为下一阶段重点；当前通过 USB 加载器日志和局域网 SSH 进行主机调试。
+- **原生 USB 上层 Lockdown / AFC / Syslog 调试服务**：底层 DWC3 WinUSB 高速环回（`usb_gadget=1`）与内核 `usbmux` v2 协议（`usb_gadget=2`）已验证通过，下一步接入用户态 `lockdown-usb`（`/dev/hakios-lockdown`）与 `usbmux-winusb.py`。
 - **相机、蜂窝网络、GNSS 定位、待机功耗及更高核数（`cpus=6/7`）**：待逐项在真机上完成独立验收。
 - **GPU 状态残留说明**：部分 GPU 运行结束后，TrustZone/GPU 状态可能需要重启一次后再进行下一轮 GPU 测试。
 

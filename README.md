@@ -19,11 +19,12 @@ Experimental research software, verified on a real Xiaomi Mi 10S in **RAM-only**
 | Wi-Fi & LAN Debug | QCA6390 PCIe/ath11k scan, WPA2-PSK association, IPv4, HTTPS 200, clean Wi-Fi stop; public-key SSH & SFTP over LAN |
 | Bluetooth | QCA6390 3 Mbaud H4 transport, BlueTool bring-up, A2DP short audio playback verified with UI remaining responsive |
 | SLPI Sensors & HID Bridge | Hexagon SLPI DSP (`pil_slpi_region@88c00000`, TrustZone PIL start & clean shutdown), GLINK/QRTR/FastRPC, 73 SNS QMI responses (0 errors); live accelerometer, gyroscope, magnetometer, front/rear ALS, and barometer; `backboardd` virtual HID services (`overlays/userland/src/inject.c`) verified end-to-end with external iOS `IOHIDEventSystemClient` receiving live ACCEL / GYRO / COMPASS / ALS events |
+| Native USB & `usbmux` | Explicit UEFI → XNU DWC_usb31 handoff (`fastboot oem run-no-usb`, `hakios.thyme_usb.c` + `hakios.thyme_usbmux.c`), driverless Windows inbox WinUSB enumeration (`VID 0x1209 / PID 0x0001`), verified USB 2.0 High-Speed 512 B bulk loopback (`usb_gadget=1`, 768 transfers / 329 KB each way, 0 errors) and `usbmux` v2 wire handshake (`usb_gadget=2`, fragmented/combined/malformed recovery PASS), clean DWC3 quiesce & automatic reboot back to Android |
 
 ### Not Yet Working / Pending Verification
 
 - **Charging control**: battery telemetry works (PM8150B FG Gen4), while active charging policy remains with existing firmware.
-- **Native iOS USB services** (`usbmuxd` / `lockdown`): planned next; USB loader logs and LAN SSH currently provide host diagnostics.
+- **Native iOS Lockdown / AFC / syslog over USB**: DWC3 WinUSB bulk loopback (`usb_gadget=1`) and kernel `usbmux` v2 wire protocol (`usb_gadget=2`) are verified; staging the userspace `lockdown-usb` daemon (`/dev/hakios-lockdown`) with `usbmux-winusb.py` is next.
 - **Camera, cellular, GNSS, standby & higher core counts (`cpus=6/7`)**: pending per-subsystem verification on this device.
 - **GPU cold-reset caveat**: after a GPU session, TrustZone/GPU state may require a reboot before another GPU-enabled run.
 
