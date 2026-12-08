@@ -51,6 +51,15 @@ hakios_battery_temperature(void)
 	return battery_temperature_c;
 }
 
+void
+hakios_battery_guard_state(int *soc, int *present, int *charger, int *charging)
+{
+	if (soc != NULL) *soc = battery_soc_percent;
+	if (present != NULL) *present = battery_present;
+	if (charger != NULL) *charger = battery_charger_present;
+	if (charging != NULL) *charging = battery_charging;
+}
+
 SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "redwood phone bits");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_soc_percent, 0, "battery state of charge, 0..100 percent, or -1 if unknown");

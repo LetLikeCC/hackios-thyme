@@ -2269,7 +2269,7 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
  */
 static int64_t
 run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
-    uint64_t budget)
+    uint64_t budget, int usb_handoff)
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
 	int64_t status;
@@ -2364,6 +2364,11 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 				log_of_hung_kernel(live, slide);
 				status = OTHER_CPU_HUNG;
 			}
+		}
+		if (usb_handoff && status == 0 && seconds_since(started) >= budget + 60) {
+			print("usb: handoff return deadline expired\n");
+			log_of_hung_kernel(live, slide);
+			status = OTHER_CPU_HUNG;
 		}
 		if (block_enabled) {
 			block_poll();
@@ -2702,7 +2707,7 @@ static const char *const thyme_boot_args[] = {
 	"umi_touch=", "umi_keys=", "umifts_scan=", "thyme=", "pmic_fg=",
 	"cpufreq=", "cpufreq_dvfs=", "cpufreq_cycles=", "cpufreq_startup=", "cpufreq_startup_khz=", "thermal=", "thermal_passive=", "thermal_stop=", "fb_scan=", "fb_filter=", "fb_threads=", "gpu=", "metal=",
 	"adreno=", "adreno_pause=", "adreno_fine=", "adreno_return=",
-	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "bootargs_loose=",
+	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "usb_gadget=", "bootargs_loose=",
 };
 
 /* A decimal number in [lo, hi]; no sign, no spaces, nothing else. */
@@ -2765,7 +2770,7 @@ thyme_bootargs_ok(const struct payload_info *pi)
 	int have_cpus = 0, have_bootcpu = 0, have_gpu = 0, have_wifi = 0, have_mac = 0;
 	int gpu = 0, metal = 0, loose = 0, have_bt = 0, have_bt_probe = 0, have_bt_baud = 0;
 	int have_thermal = 0, thermal_disabled = 0, have_thermal_passive = 0, have_thermal_stop = 0;
-	int have_slpi = 0, have_slpi_step = 0, have_slpi_keep = 0, have_sns = 0;
+	int have_slpi = 0, have_slpi_step = 0, have_slpi_keep = 0, have_sns = 0, have_usb_gadget = 0;
 	int have_cycles = 0;
 	int have_cpufreq = 0, have_dvfs = 0, have_startup = 0, have_startup_khz = 0;
 
@@ -2968,6 +2973,12 @@ thyme_bootargs_ok(const struct payload_info *pi)
 				return 0;
 			}
 			have_mac = 1;
+		} else if (starts_with(c, "usb_gadget=")) {
+			if (have_usb_gadget || !arg_number(v, end, 1, 2)) {
+				print("thyme: usb_gadget= takes one value 1 or 2\n");
+				return 0;
+			}
+			have_usb_gadget = 1;
 		}
 		c = end;
 	}
@@ -3072,9 +3083,10 @@ choose_window(const struct payload_info *pi)
  * written to the log partition. Returns 0 if the kernel could not be started.
  */
 static int starts_with(const char *s, const char *prefix);
+static void usb_stop_for_handoff(void);
 
 static int
-run_kernel(int have_checkpoint, uint64_t checkpoint)
+run_kernel(int have_checkpoint, uint64_t checkpoint, int usb_handoff)
 {
 	static uint8_t map_buf[65536];
 	uint64_t map_size, map_key, desc_size;
@@ -3256,15 +3268,22 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 
 	/* Give the kernel the address of our return stub and the checkpoint to stop at. */
+	int has_return_stub = 0;
 	for (uint64_t *q = (uint64_t *)kern_lo; q < (uint64_t *)kern_hi; q++) {
 		if (*q == 0x545352444C554E58ULL /* "XNULDRST" */) {
 			q[1] = kernel_mpidr != this_mpidr ? (uint64_t)(uintptr_t)&other_cpu_return_stub :
 			    (uint64_t)(uintptr_t)&loader_return_stub;
 			q[2] = checkpoint;
 			q[3] = slide;
+			has_return_stub = 1;
 			print("return slot patched at %x, checkpoint %d\n", (uint64_t)(uintptr_t)q, checkpoint);
 			break;
 		}
+	}
+	if (usb_handoff && (kernel_mpidr == this_mpidr || checkpoint != 0 ||
+	    kernel_budget == 0 || kernel_budget > 999999 || kernel_live == NULL || !has_return_stub)) {
+		print("usb: handoff requires a timed secondary-core run with live watcher and return stub\n");
+		return 0;
 	}
 
 	/* --- boot_args ------------------------------------------------------ */
@@ -3396,6 +3415,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	dt_begin(&w, "chosen");
 	dt_prop_str(&w, "hakios-board", plat->name);
+	if (usb_handoff) {
+		dt_prop_u32(&w, "hakios-usb-handoff", 1);
+	}
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", phys_base);
 	dt_prop_u64(&w, "dram-size", win_size);
@@ -3616,6 +3638,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
+	if (usb_handoff) {
+		usb_stop_for_handoff();
+	}
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
 
@@ -3648,7 +3673,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			jump_to_kernel((uint64_t)(uintptr_t)&loader_return_stub, 0);
 		}
 		if (kernel_mpidr != this_mpidr) {
-			int64_t status = run_on_other_cpu(kernel_mpidr, entry_va + slide, ba_pa, kernel_live, slide, kernel_budget);
+			int64_t status = run_on_other_cpu(kernel_mpidr, entry_va + slide, ba_pa, kernel_live, slide,
+			    kernel_budget, usb_handoff);
 
 			wdt_set_ms(WDT_BITE_MS);
 			if (status != 0) {
@@ -3882,6 +3908,28 @@ usb_wait(uint8_t endpoint)
 
 static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
 
+static void
+usb_stop_for_handoff(void)
+{
+	/* The run command and its reply are both complete, so neither bulk buffer is in flight. */
+	efi_status status = USB->free_transfer_buffer(usb_tx_buf);
+	if (!EFI_ERROR(status)) {
+		status = USB->free_transfer_buffer(usb_rx_buf);
+	}
+	if (!EFI_ERROR(status)) {
+		status = USB->stop();
+	}
+	if (EFI_ERROR(status)) {
+		print("usb: firmware device stop failed %x; resetting\n", status);
+		reboot();
+	}
+	/* Qualcomm's Stop contract disallows further access to this protocol. */
+	USB = NULL;
+	usb_tx_buf = usb_rx_buf = NULL;
+	usb_connected = usb_rx_queued = 0;
+	print("usb: firmware device stopped for kernel handoff\n");
+}
+
 static int64_t
 usb_rx(uint8_t *buf, uint64_t len)
 {
@@ -3905,7 +3953,7 @@ usb_tx(const uint8_t *data, uint64_t len)
 	return usb_wait(USB_EP_IN);
 }
 
-static void
+static int
 fb_reply(const char *code, const char *text)
 {
 	uint32_t n = 0;
@@ -3915,7 +3963,7 @@ fb_reply(const char *code, const char *text)
 	for (; *text && n < 63; text++) {
 		usb_tx_buf[n++] = (uint8_t)*text;
 	}
-	usb_tx(usb_tx_buf, n);
+	return usb_tx(usb_tx_buf, n) >= 0;
 }
 
 static void
@@ -4075,20 +4123,31 @@ fb_command(char *cmd)
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem run") || starts_with(cmd, "oem selftest")) {
 			int selftest = starts_with(cmd, "oem selftest");
+			int usb_handoff = starts_with(cmd, "oem run-no-usb");
+			if (usb_handoff && !str_eq(cmd, "oem run-no-usb")) {
+				fb_reply("FAIL", "USB handoff takes no arguments");
+				return;
+			}
 			const char *arg = cmd + 7;
 			while (*arg == ' ') {
 				arg++;
 			}
-			int have_cp = selftest || (*arg >= '0' && *arg <= '9');
-			uint64_t cp = selftest ? CHECKPOINT_SELFTEST : parse_number(arg, 10);
+			int have_cp = !usb_handoff && (selftest || (*arg >= '0' && *arg <= '9'));
+			uint64_t cp = selftest ? CHECKPOINT_SELFTEST : (usb_handoff ? 0 : parse_number(arg, 10));
 
+			int replied = fb_reply("OKAY", "");
+			if (usb_handoff && !replied) {
+				return;
+			}
 			set_result("running", cp, 0);
-			fb_reply("OKAY", "");
 			log_len = 0;
 			print("== XNULOADER run (usb) ==\n");
-			if (!run_kernel(have_cp, cp)) {
+			if (!run_kernel(have_cp, cp, usb_handoff)) {
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
+			}
+			if (usb_handoff && USB == NULL) {
+				reboot();
 			}
 		} else if (starts_with(cmd, "oem hang")) {
 			fb_reply("OKAY", "watchdog test: not petting any more");
@@ -4311,7 +4370,7 @@ efi_main(efi_handle image, efi_system_table *st)
 
 	/* One-shot mode: run the kernel that came with the image, then reset. */
 	if (have_payload) {
-		run_kernel(0, 0);
+		run_kernel(0, 0, 0);
 	}
 	reboot();
 	return 0;

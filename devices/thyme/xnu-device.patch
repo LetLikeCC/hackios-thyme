@@ -15,7 +15,7 @@
  bsd/dev/hakios.buttons.c	standard
  bsd/dev/hakios.battery.c	standard
  bsd/dev/hakios.ufs.c	standard
-@@ -639,3 +647,9 @@
+@@ -639,3 +647,11 @@
  bsd/skywalk/packet/pbufpool.c			optional skywalk
  bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
  bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
@@ -25,6 +25,8 @@
 +bsd/dev/hakios.thermal.c standard
 +bsd/dev/hakios.display.c standard
 +bsd/dev/hakios.thyme_slpi.c	standard
++bsd/dev/hakios.thyme_usb.c	standard
++bsd/dev/hakios.thyme_usbmux.c	standard
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -149,6 +149,7 @@
@@ -110,7 +112,7 @@
  static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;
 --- a/osfmk/arm64/loader_return.c
 +++ b/osfmk/arm64/loader_return.c
-@@ -44,12 +44,15 @@
+@@ -44,12 +44,16 @@
  
  void loader_log_putc(char c);
  void loader_return(void);
@@ -124,6 +126,7 @@
  extern void hakios_adsp_quiesce(void);
 +extern void hakios_slpi_stop(void);
 +extern void hakios_slpi_quiesce(void);
++extern void hakios_thyme_usb_quiesce(void);
  extern void hakios_mpss_stop(void);
  extern void hakios_mpss_quiesce(void);
 @@ -66,6 +69,27 @@
@@ -165,7 +168,11 @@
  		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
  		gic_v3_irq_cpu_shutdown();
  	}
-@@ -375,5 +399,6 @@
+@@ -373,8 +398,10 @@
+ 	psci_smp_stop_others();
+ #endif
++	hakios_thyme_usb_quiesce();    /* stop DWC3 peripheral DMA and restore HS PHY session before return */
+ 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
  	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
  	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
  	hakios_adsp_quiesce();         /* nor the audio DSP */
