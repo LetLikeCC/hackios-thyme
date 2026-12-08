@@ -488,6 +488,39 @@ Next step on this stack is compiling and staging the userspace `lockdown-usb`
 daemon (`/dev/hakios-lockdown`) with `tools/usbmux-winusb.py` for full
 Lockdown pairing, syslog, screenshot, and AFC over USB.
 
+### Userspace `lockdown-usb`, Mutual-TLS 1.2, Diagnostics & AFC (2026-12-09)
+
+Imported `lockdown-usb.c`, `lockdown-pairing.c/.h`, `lockdown-tls.c/.h`,
+`afc-ram.c/.h`, `installation-inventory.m/.h`, `screenshot-link.c/.h`,
+`syslog-kmsg.c/.h`, `hdb_network.h`, and `hakios.kmsg.h` into `tools/` and
+cross-compiled arm64 `lockdown-usb` (`4f21cf8f...`, 110 KB) against iPhoneOS
+16.5 SDK + OpenSSL 3 (`libssl.3.dylib`/`libcrypto.3.dylib` from `/var/jb/usr/lib`).
+Packaged into isolated `out/thyme/usb-gadget-SezhUh/root-usb-lockdown.apfs`
+(`4d5933ad...`, paired with `D:\hakios\staging\system-hdb-20F66.apfs` and an
+ephemeral per-run RAM approval plist in `/private/var/tmp/hakios-lockdown-approval.plist`).
+
+Real-hardware 115 s RAM run (`thyme-usb-lockdown-e2e-v3.*`, `usb_gadget=2`,
+host bridge `tools/usbmux-winusb.py` → Windows WinUSB `VID_1209&PID_0001`):
+- **usbmuxd `ListDevices`**: `DeviceID=1532000470`, `Serial=thyme-usb-5b5078d6be63929c69d1` (**PASS**).
+- **Lockdown plaintext**: `QueryType` → `com.apple.mobile.lockdown`; `GetValue` →
+  `Product=HakiOS`, `Model=thyme`, `SoC=SM8250-AC`, `Version=16.5 (20F66)`,
+  `DeviceName=Xiaomi Mi 10S`; `DevicePublicKey` → on-device 2048-bit RSA key
+  generated in RAM (**PASS**).
+- **Mutual-TLS 1.2 pairing**: `Pair` + `ValidatePair` + `StartSession` upgraded
+  the live USB socket to `TLSv1.2` (`ECDHE-RSA-AES256-GCM-SHA384`) with mutual
+  certificate verification and returned encrypted `ProductVersion=16.5` (**PASS**).
+- **`com.apple.mobile.diagnostics_relay` (port 62080, TLS 1.2)**: `Status=Success`,
+  `USB={'InvalidMuxFrames': 0, 'Stage': 2, 'Configuration': 1, 'BusResets': 1, 'Reconnects': 0}` (**PASS**).
+- **`com.apple.afc` (port 62081, TLS 1.2)**: `DeviceInfo` (`Model=Xiaomi Mi 10S`,
+  `FSBlockSize=16384`, `FSTotalBytes=33554432`, `FSFreeBytes=33554432`), `ReadDir /`,
+  and a 45-byte file write + read-back + remove round-trip verified byte-for-byte (**PASS**).
+- **Pending items**: `StartService("com.apple.mobile.installation_proxy")` opened
+  port 62082 over TLS 1.2, but `LSApplicationWorkspace` lookup exited `lockdown-usb`
+  (likely missing entitlement/signing); `syslog_relay` and `screenshotr` await kernel
+  `kern.hakios_hdb_kmsg` and `kern.hakios.hdb_framebuffer` sysctls.
+- **Recovery**: clean return (`1,441,823` bytes in `logdump`), automatic cold-reboot
+  to stock Android confirmed via ADB (`thyme`, `sys.boot_completed=1`).
+
 ## QCA6390 Bluetooth
 
 Add `umi_bt=1` to boot iOS with the QCA6390 Bluetooth transport. The
