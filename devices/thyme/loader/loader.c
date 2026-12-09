@@ -2705,7 +2705,7 @@ static const char *const thyme_boot_args[] = {
 	"-v", "debug=", "keepsyms=", "serial=", "systrace=", "epoch=",
 	"cpus=", "bootcpu=", "loader_return_after=", "sb_delay=",
 	"umi_touch=", "umi_keys=", "umifts_scan=", "thyme=", "pmic_fg=",
-	"cpufreq=", "cpufreq_dvfs=", "cpufreq_cycles=", "cpufreq_startup=", "cpufreq_startup_khz=", "thermal=", "thermal_passive=", "thermal_stop=", "fb_scan=", "fb_filter=", "fb_threads=", "gpu=", "metal=",
+	"cpufreq=", "cpufreq_dvfs=", "cpufreq_cycles=", "cpufreq_startup=", "cpufreq_startup_khz=", "thermal=", "thermal_passive=", "thermal_stop=", "thermal_battery_stop=", "fb_scan=", "fb_filter=", "fb_threads=", "gpu=", "metal=",
 	"adreno=", "adreno_pause=", "adreno_fine=", "adreno_return=",
 	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "usb_gadget=", "hdb_screen=", "hdb_usb_log=", "bootargs_loose=",
 };
@@ -2769,7 +2769,7 @@ thyme_bootargs_ok(const struct payload_info *pi)
 {
 	int have_cpus = 0, have_bootcpu = 0, have_gpu = 0, have_wifi = 0, have_mac = 0;
 	int gpu = 0, metal = 0, loose = 0, have_bt = 0, have_bt_probe = 0, have_bt_baud = 0;
-	int have_thermal = 0, thermal_disabled = 0, have_thermal_passive = 0, have_thermal_stop = 0;
+	int have_thermal = 0, thermal_disabled = 0, have_thermal_passive = 0, have_thermal_stop = 0, have_thermal_battery_stop = 0;
 	int have_slpi = 0, have_slpi_step = 0, have_slpi_keep = 0, have_sns = 0, have_usb_gadget = 0, have_hdb_screen = 0, have_hdb_usb_log = 0;
 	int have_cycles = 0;
 	int have_cpufreq = 0, have_dvfs = 0, have_startup = 0, have_startup_khz = 0;
@@ -2884,6 +2884,12 @@ thyme_bootargs_ok(const struct payload_info *pi)
 				return 0;
 			}
 			have_thermal_stop = 1;
+		} else if (starts_with(c, "thermal_battery_stop=")) {
+			if (have_thermal_battery_stop || !arg_number(v, end, 35, 65)) {
+				print("thyme: thermal_battery_stop= takes one value in Celsius (35..65)\n");
+				return 0;
+			}
+			have_thermal_battery_stop = 1;
 		} else if (starts_with(c, "loader_return_after=")) {
 			if (!arg_number(v, end, 0, 86400)) {
 				print("thyme: loader_return_after= takes seconds (0..86400)\n");
@@ -3006,8 +3012,8 @@ thyme_bootargs_ok(const struct payload_info *pi)
 		print("thyme: cpufreq_startup_khz= requires cpufreq_startup=\n");
 		return 0;
 	}
-	if (thermal_disabled && (have_thermal_stop || have_thermal_passive)) {
-		print("thyme: thermal_stop= and thermal_passive= require thermal monitoring\n");
+	if (thermal_disabled && (have_thermal_stop || have_thermal_passive || have_thermal_battery_stop)) {
+		print("thyme: thermal_stop=, thermal_passive=, and thermal_battery_stop= require thermal monitoring\n");
 		return 0;
 	}
 	if (metal && !gpu) {

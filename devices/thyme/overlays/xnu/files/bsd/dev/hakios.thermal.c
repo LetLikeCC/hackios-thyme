@@ -83,7 +83,10 @@ static const struct thermal_zone thyme_peripheral_zones[] = {
     sizeof(thyme_peripheral_zones) / sizeof(thyme_peripheral_zones[0]))
 _Static_assert(THYME_THERMAL_ZONES <= THERMAL_ZONES, "thyme zones must fit the driver table");
 static uint32_t thermal_stop_celsius;
+static uint32_t thermal_battery_stop_celsius;
 static bool thermal_caps_on;                    /* cpufreq raised a group: there are caps to set */
+
+#define THERMAL_BATTERY_MAX_VALID 800           /* tenths of C; filter 125.0 C open-circuit glitches */
 
 /* what the sysctls show, kept by the service's thread and read by anyone */
 static LCK_GRP_DECLARE(thermal_lck_grp, "hakios-thermal");
@@ -213,7 +216,7 @@ static void
 thermal_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	uint64_t ticks = 0;
-	unsigned return_ticks = 0;
+	unsigned return_ticks = 0, battery_return_ticks = 0, implausible_batt_logs = 0;
 	bool was_blind = false, returning = false;
 
 	for (;;) {
@@ -224,6 +227,13 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 		char a[16];
 
 		battery = battery <= -273 ? -2730 : battery * 10;
+		if (battery >= THERMAL_BATTERY_MAX_VALID) {
+			if (implausible_batt_logs < 8) {
+				implausible_batt_logs++;
+				tell("thermal: ignoring implausible battery reading %s C\n", tenths_text(battery, a, sizeof(a)));
+			}
+			battery = -2730;
+		}
 		for (int z = 0; z < thermal_zone_count; z++) {
 			readings[z] = read_sensor(hakios_thermal_zones[z].block, hakios_thermal_zones[z].sensor);
 			if (readings[z] > peak) {
@@ -254,16 +264,29 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 			    hakios_thermal_zones[gov.hottest].name, tenths_text(gov.hottest_temp, a, sizeof(a)),
 			    THERMAL_EMERGENCY_TICKS * THERMAL_TICK_MS);
 		}
-		if (!returning && thermal_return_due(&return_ticks, peak, thermal_stop_celsius)) {
+		if (thermal_battery_stop_celsius != 0 && battery > -2730 &&
+		    battery >= (int)thermal_battery_stop_celsius * 10) {
+			battery_return_ticks++;
+		} else {
+			battery_return_ticks = 0;
+		}
+		const bool battery_stop_due = battery_return_ticks >= THERMAL_RETURN_TICKS;
+		if (!returning && (battery_stop_due || thermal_return_due(&return_ticks, peak, thermal_stop_celsius))) {
 			returning = true;
 			if (thermal_caps_on) {
 				for (int d = 0; d < THERMAL_DOMAINS; d++) {
 					hakios_cpufreq_cap(d, 0);
 				}
 			}
-			tell("thermal: %s at %s C, thermal_stop=%u sustained for %d ms; requesting orderly return\n",
-			    hakios_thermal_zones[peak_zone].name, tenths_text(peak, a, sizeof(a)),
-			    thermal_stop_celsius, THERMAL_RETURN_TICKS * THERMAL_TICK_MS);
+			if (battery_stop_due) {
+				tell("thermal: battery at %s C, thermal_battery_stop=%u sustained for %d ms; requesting orderly return\n",
+				    tenths_text(battery, a, sizeof(a)), thermal_battery_stop_celsius,
+				    THERMAL_RETURN_TICKS * THERMAL_TICK_MS);
+			} else {
+				tell("thermal: %s at %s C, thermal_stop=%u sustained for %d ms; requesting orderly return\n",
+				    hakios_thermal_zones[peak_zone].name, tenths_text(peak, a, sizeof(a)),
+				    thermal_stop_celsius, THERMAL_RETURN_TICKS * THERMAL_TICK_MS);
+			}
 			loader_request_thermal_stop();
 		}
 		if (++ticks % (60000 / THERMAL_TICK_MS) == 0) {
@@ -297,6 +320,10 @@ hakios_thermal_init(void)
 	if (thermal_stop_celsius < 30 || thermal_stop_celsius > 105) {
 		thermal_stop_celsius = 0;
 	}
+	PE_parse_boot_argn("thermal_battery_stop", &thermal_battery_stop_celsius, sizeof(thermal_battery_stop_celsius));
+	if (thermal_battery_stop_celsius < 35 || thermal_battery_stop_celsius > 65) {
+		thermal_battery_stop_celsius = 0;
+	}
 	PE_parse_boot_argn("thermal_passive", &passive_celsius, sizeof(passive_celsius));
 	if (passive_celsius < 40 || passive_celsius > 95) {
 		passive_celsius = 0;
@@ -306,7 +333,7 @@ hakios_thermal_init(void)
 		raised |= top[d] >= 0;
 	}
 	/* on the phone only: QEMU has no TSENS, and without cpufreq=1 the firmware's speeds are modest */
-	if (mode == 0 || (mode == 1 && !raised && thermal_stop_celsius == 0)) {
+	if (mode == 0 || (mode == 1 && !raised && thermal_stop_celsius == 0 && thermal_battery_stop_celsius == 0)) {
 		return;
 	}
 	if (thermal_board_is("thyme")) {
@@ -336,6 +363,10 @@ hakios_thermal_init(void)
 	    tenths_text(readings[14], a, sizeof(a)), thermal_caps_on ? "on" : "off (watching only)", THERMAL_TICK_MS);
 	if (thermal_stop_celsius != 0) {
 		tell("thermal: orderly return armed at %u C\n", thermal_stop_celsius);
+	}
+	if (thermal_battery_stop_celsius != 0) {
+		tell("thermal: battery orderly return armed at %u C (debounced %d ms)\n",
+		    thermal_battery_stop_celsius, THERMAL_RETURN_TICKS * THERMAL_TICK_MS);
 	}
 	if (kernel_thread_start(thermal_thread, NULL, &thread) != KERN_SUCCESS) {
 		tell("thermal: no thread: the cores are NOT watched\n");
