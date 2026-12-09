@@ -12,10 +12,10 @@ Experimental research software, verified on a real Xiaomi Mi 10S in **RAM-only**
 
 | Subsystem | Hardware-Verified Status (Mi 10S `thyme`) |
 |---|---|
-| RAM Boot & Recovery | UEFI + `xnuloader` → XNU (Darwin 22.5.0) on **4 cores** and **5 cores** (`cpus=5`, physical cores 3–7) → iOS 16.5 SpringBoard; timer and thermal orderly return + ADB-verified recovery back to stock Android |
+| RAM Boot & Recovery | UEFI + `xnuloader` → XNU (Darwin 22.5.0) on **4, 5, and 7 cores** (`cpus=7`, all 7 non-UEFI physical cores 1–7) → iOS 16.5 SpringBoard; timer and thermal orderly return + ADB-verified recovery back to stock Android |
 | Display, Touch & GPU | 1080×2340 panel (`0x9c000000`), ST FTS multitouch, Adreno 650 (`Mesa 25.0.7; FD650`, zap window `0x8c41a000`), ~37.7 fps in Home Screen edit animation (`fb_filter=0`) |
-| Keys, Battery & Thermal | PM8150 power & volume keys; PM8150B FG Gen4 battery telemetry; all **25/25** TSENS zones valid; controlled passive throttling (`thermal_passive=52/55`) and orderly thermal stop verified |
-| CPUFreq & EPSS Calibration | Full-range EPSS hardware cycle calibration (`614.4–2841.6 MHz`, steady-state error ≤ ±0.8 ppm) + DVFS boost-threshold tuning; verified Silver `row 0` hardware floor (`403.2 MHz`) and 4-big-core Prime clamp (`2841.6 MHz`) |
+| Keys, Battery & Thermal | PM8150 power & volume keys; PM8150B FG Gen4 battery telemetry; all **25/25** TSENS zones valid; battery glitch filtering (`>= 80 °C`) + debounced `thermal_battery_stop=` (`2000 ms`), controlled passive throttling (`thermal_passive=52/55`), and orderly thermal stop verified |
+| CPUFreq & EPSS Calibration | Full-range EPSS hardware cycle calibration across all 3 domains on **4/5/7 cores** (`614.4–2841.6 MHz`, steady-state error ≤ ±0.8 ppm, 7-thread full saturation `236.7k blk/s`, +34.5% over 4-thread) + DVFS boost-threshold tuning; verified Silver `row 0` hardware floor (`403.2 MHz`) and multi-core Prime LMh clamp (`2841.6 MHz`) |
 | Wi-Fi & LAN Debug | QCA6390 PCIe/ath11k scan, WPA2-PSK association, IPv4, HTTPS 200, clean Wi-Fi stop; public-key SSH & SFTP over LAN |
 | Bluetooth | QCA6390 3 Mbaud H4 transport, BlueTool bring-up, A2DP short audio playback verified with UI remaining responsive |
 | SLPI Sensors & HID Bridge | Hexagon SLPI DSP (`pil_slpi_region@88c00000`, TrustZone PIL start & clean shutdown), GLINK/QRTR/FastRPC, 73 SNS QMI responses (0 errors); live accelerometer, gyroscope, magnetometer, front/rear ALS, and barometer; `backboardd` virtual HID services (`overlays/userland/src/inject.c`) verified end-to-end with external iOS `IOHIDEventSystemClient` receiving live ACCEL / GYRO / COMPASS / ALS events |
@@ -25,7 +25,7 @@ Experimental research software, verified on a real Xiaomi Mi 10S in **RAM-only**
 
 - **Charging control**: battery telemetry works (PM8150B FG Gen4), while active charging policy remains with existing firmware.
 - **Remaining USB service (`installation_proxy`)**: Lockdown, mutual-TLS 1.2, Diagnostics Relay, RAM AFC, live `syslog_relay`, and live `screenshotr` PNG capture are verified over USB; `installation_proxy` LaunchServices lookup remains to be verified after SpringBoard/lsd warm-up.
-- **Camera, cellular, GNSS, standby & higher core counts (`cpus=6/7`)**: pending per-subsystem verification on this device.
+- **Camera, cellular, GNSS & long standby**: pending per-subsystem verification on this device.
 - **GPU cold-reset caveat**: after a GPU session, TrustZone/GPU state may require a reboot before another GPU-enabled run.
 
 ## Acknowledgements

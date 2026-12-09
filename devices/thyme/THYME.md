@@ -545,6 +545,48 @@ hdb_usb_log=1`, `thyme-usb-debug-services.*`):
   back to stock Android confirmed via ADB (`thyme`, `sys.boot_completed=1`).
   (`installation_proxy` remains open for post-SpringBoard warm-up / entitlement testing.)
 
+### Battery thermal glitch filtering & 7-core expansion (2026-12-09 / 12-10)
+
+Ported the battery temperature glitch filter and debounced battery thermal stop
+from upstream `8551993e`:
+- `bsd/dev/hakios.thermal.c`: filters implausible battery temperature readings
+  `>= 80.0 °C` (e.g., `125.0 °C` open-circuit glitches) to `-2730` with capped
+  logging (up to 8 entries), and adds `thermal_battery_stop=<35..65>` with
+  `THERMAL_RETURN_TICKS` (2000 ms) debounce calling `loader_request_thermal_stop()`.
+- `loader/loader.c`: whitelists `thermal_battery_stop=35..65` (requiring thermal
+  monitoring).
+
+Isolated build `out/thyme/thermal-7core.path` (`efi/loader.efi` `064cb3be...`,
+`kernel.thermal-7core` `a137177d...`, 7-thread `root-epss-7core.apfs`
+`81bff106...`) verified across **two consecutive 210 s RAM-only runs** on
+**all 7 non-UEFI cores** (`bootcpu=7 cpus=7`, physical cores **1–3 Silver**,
+**4–6 Gold**, **7 Prime**, core 0 reserved for UEFI, `cpufreq_startup=120`,
+`cpufreq_startup_khz=905000`, `thermal_stop=68`, `thermal_battery_stop=50`,
+`XL_FOLLOW` unset, `logs/thyme-20261209/thyme-thermal-7core*.log`):
+- **Topology & scheduler**: `hw.ncpu=7`, all 3 EPSS domains active (`group 0`: 3
+  Silver, `group 1`: 3 Gold, `group 2`: 1 Prime); XNU `small_cores_apart` pairs
+  Silver cores 3/2/1 as secondaries of Gold 4/5/6 while leaving Prime 7 standalone
+  (`hw.activecpu=4`), offloading background iOS daemons onto Silver during 4-thread
+  compute loads.
+- **Battery thermal guard**: kernel armed `thermal: battery orderly return armed
+  at 50 C (debounced 2000 ms)`; `kern.hakios.thermal` reported live PM8150B battery
+  temperature cleanly across all 6 phase snapshots (`26.0 °C` boot → `27.0 °C`
+  through 7-core full load and cooldown) with zero implausible readings and zero
+  false stops.
+- **Throughput & EPSS accuracy (v1 & v2)**:
+  - 1-thread (10 s): `274,930` blocks (`27.5k blk/s`, v1) / `263,098` (`26.3k blk/s`, v2).
+  - 4-thread (10 s): **`1,819,330` blocks (`181.9k blk/s`, v1, peak 57.0 °C, 0 soft
+    stop)** / `1,759,656` (`176.0k blk/s`, v2, peak 59.7 °C) — **+40.2% vs 4-core**
+    (`129.8k`) and **+16.8% vs 5-core** (`155.7k`).
+  - **7-thread full-core saturation (v2 Phase 5)**: all 7 cores hit **100.0% busy
+    simultaneously** (Silver 1–3 at `1804.8 MHz`, Gold 4–6 at `2419.2 MHz`, steady-state
+    EPSS error **`-0.2..+0.2 ppm`**; Prime 7 requested `3187.2 MHz`, hardware LMh
+    clamped at `2841.6 MHz`, `-10.84%`, 0 software throttles), completing **`1,479,060`
+    blocks in 6.25 s (`236.7k blk/s`, +34.5% over 4-thread)** before hitting the
+    `60.0 °C` test soft stop (`60.1 °C`), then cooling to `41.5 °C` in 8 s at idle OPPs.
+- **Recovery**: both runs ended with clean timer return (`result: returned 1441823 0`),
+  `./xl reboot`, and ADB-verified return to stock Android (`thyme`, `sys.boot_completed=1`).
+
 ## QCA6390 Bluetooth
 
 Add `umi_bt=1` to boot iOS with the QCA6390 Bluetooth transport. The

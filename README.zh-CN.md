@@ -12,10 +12,10 @@
 
 | 子系统 | 小米 10S（`thyme`）真机已验证状态 |
 |---|---|
-| RAM 启动与回收 | UEFI + `xnuloader` → XNU（Darwin 22.5.0）**4 核**与 **5 核**（`cpus=5`，物理核 3–7）进入 iOS 16.5 SpringBoard；支持定时返回与温控有序退出，ADB 复核安全恢复原厂 Android |
+| RAM 启动与回收 | UEFI + `xnuloader` → XNU（Darwin 22.5.0）**4 核、5 核与 7 核**（`cpus=7`，全部 7 颗非 UEFI 物理核 1–7）进入 iOS 16.5 SpringBoard；支持定时返回与温控有序退出，ADB 复核安全恢复原厂 Android |
 | 显示、触控与 GPU | 1080×2340 屏幕（`0x9c000000`）、ST FTS 多点触控、Adreno 650 硬件渲染（`Mesa 25.0.7; FD650`，zap 窗口 `0x8c41a000`），主屏编辑动画约 37.7 fps（`fb_filter=0`） |
-| 按键、电量计与温控 | PM8150 电源/音量键；PM8150B FG Gen4 电池遥测；**25/25** 路 TSENS 芯片温度通道有效；受控被动热降频闭环（`thermal_passive=52/55`）与有序热退出均已实测通过 |
-| CPU 调频与 EPSS 周期校准 | 全频域 EPSS 硬件周期校准（`614.4–2841.6 MHz`，稳态误差 ≤ ±0.8 ppm）与 DVFS 升档阈值调优；已实测确认 Silver `row 0` 硬件地板（`403.2 MHz`）及四核大核满载下 Prime 硬件钳制（`2841.6 MHz`） |
+| 按键、电量计与温控 | PM8150 电源/音量键；PM8150B FG Gen4 电池遥测；**25/25** 路 TSENS 芯片温度通道有效；电池温度毛刺过滤（`>= 80 °C`）与 2000 ms 防抖 `thermal_battery_stop=`、受控被动热降频闭环（`thermal_passive=52/55`）及有序热退出均已实测通过 |
+| CPU 调频与 EPSS 周期校准 | **4/5/7 核**全三频域 EPSS 硬件周期校准（`614.4–2841.6 MHz`，稳态误差 ≤ ±0.8 ppm，7 线程满载 `236.7k blk/s`，较 4 线程 +34.5%）与 DVFS 升档阈值调优；已实测确认 Silver `row 0` 硬件地板（`403.2 MHz`）及多核满载下 Prime 硬件 LMh 钳制（`2841.6 MHz`） |
 | Wi-Fi 与局域网调试 | QCA6390 PCIe/ath11k 扫描、WPA2-PSK 入网、IPv4、HTTPS 200 与干净停机；局域网公钥 SSH / SFTP 调试畅通 |
 | 蓝牙 | QCA6390 3 Mbaud H4 通道、BlueTool 初始化与 A2DP 短音播放通过（播放后界面保持响应） |
 | SLPI 传感器与 HID 桥接 | Hexagon SLPI DSP（`pil_slpi_region@88c00000`，TrustZone PIL 启动与干净下电）、GLINK/QRTR/FastRPC、73 次 SNS QMI 响应 0 错误；加速度计、陀螺仪、磁力计、前后光感与气压计全部出真值；`backboardd` 虚拟 HID 服务（`overlays/userland/src/inject.c`）已完成端到端实测，独立外部 iOS `IOHIDEventSystemClient` 客户端实收 ACCEL / GYRO / COMPASS / ALS 实时事件 |
@@ -25,7 +25,7 @@
 
 - **充电控制**：PM8150B FG Gen4 电池电量与温度遥测已打通，主动充放电策略仍由既有固件接管。
 - **其余 USB 扩展服务（`installation_proxy`）**：Lockdown、双向 TLS 1.2、Diagnostics Relay、RAM AFC、实时 `syslog_relay` 与 `screenshotr` PNG 截图均已实机验收；`installation_proxy` 待 SpringBoard/`lsd` 完整就绪后复验权限与返回。
-- **相机、蜂窝网络、GNSS 定位、待机功耗及更高核数（`cpus=6/7`）**：待逐项在真机上完成独立验收。
+- **相机、蜂窝网络、GNSS 定位与长待机功耗**：待逐项在真机上完成独立验收。
 - **GPU 状态残留说明**：部分 GPU 运行结束后，TrustZone/GPU 状态可能需要重启一次后再进行下一轮 GPU 测试。
 
 ## 致谢
