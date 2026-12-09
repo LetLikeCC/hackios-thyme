@@ -521,6 +521,30 @@ host bridge `tools/usbmux-winusb.py` → Windows WinUSB `VID_1209&PID_0001`):
 - **Recovery**: clean return (`1,441,823` bytes in `logdump`), automatic cold-reboot
   to stock Android confirmed via ADB (`thyme`, `sys.boot_completed=1`).
 
+### USB `syslog_relay` & `screenshotr` (2026-12-09)
+
+Added the two root-only debug sysctls gated by explicit boot arguments (and
+whitelisted in `loader.c`):
+- `kern.hakios.hdb_framebuffer` (`hdb_screen=1`, `MiniIOMobileFramebuffer.cpp`):
+  snapshots the composited panel framebuffer (`fComposeBase`/`fBase`) with an
+  `HKFB` header outside `fLock`.
+- `kern.hakios_hdb_kmsg` (`hdb_usb_log=1`, `bsd/kern/subr_log.c` + `bsd/sys/hakios.kmsg.h`):
+  exposes a non-destructive cursor over XNU's `msgbufp` ring buffer.
+
+Isolated build `out/thyme/usb-debug.path` (`efi/loader.efi` `57665f5f...`,
+`kernel.usb-debug` `2a9568de...`, `xnu-device.patch` reverse-check passed)
+verified on real hardware in a 135 s RAM run (`gpu=1 usb_gadget=2 hdb_screen=1
+hdb_usb_log=1`, `thyme-usb-debug-services.*`):
+- **`com.apple.syslog_relay` (port 62084, TLS 1.2)**: streamed **3,224 bytes /
+  30 live kernel log lines** directly over USB (**PASS**).
+- **`com.apple.mobile.screenshotr` (port 62083, TLS 1.2, DeviceLink 300)**:
+  returned a valid **1080×2400 8-bit RGB PNG** (`40,611` bytes, crisp Apple boot
+  logo verified by visual inspection, saved to `logs/thyme-20261209/thyme-usb-screenshot.png`)
+  (**PASS**).
+- **Recovery**: clean return (`1,441,823` bytes in `logdump`), automatic cold-reboot
+  back to stock Android confirmed via ADB (`thyme`, `sys.boot_completed=1`).
+  (`installation_proxy` remains open for post-SpringBoard warm-up / entitlement testing.)
+
 ## QCA6390 Bluetooth
 
 Add `umi_bt=1` to boot iOS with the QCA6390 Bluetooth transport. The
