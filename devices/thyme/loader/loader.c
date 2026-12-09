@@ -2707,7 +2707,7 @@ static const char *const thyme_boot_args[] = {
 	"umi_touch=", "umi_keys=", "umifts_scan=", "thyme=", "pmic_fg=",
 	"cpufreq=", "cpufreq_dvfs=", "cpufreq_cycles=", "cpufreq_startup=", "cpufreq_startup_khz=", "thermal=", "thermal_passive=", "thermal_stop=", "fb_scan=", "fb_filter=", "fb_threads=", "gpu=", "metal=",
 	"adreno=", "adreno_pause=", "adreno_fine=", "adreno_return=",
-	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "usb_gadget=", "bootargs_loose=",
+	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "usb_gadget=", "hdb_screen=", "hdb_usb_log=", "bootargs_loose=",
 };
 
 /* A decimal number in [lo, hi]; no sign, no spaces, nothing else. */
@@ -2770,7 +2770,7 @@ thyme_bootargs_ok(const struct payload_info *pi)
 	int have_cpus = 0, have_bootcpu = 0, have_gpu = 0, have_wifi = 0, have_mac = 0;
 	int gpu = 0, metal = 0, loose = 0, have_bt = 0, have_bt_probe = 0, have_bt_baud = 0;
 	int have_thermal = 0, thermal_disabled = 0, have_thermal_passive = 0, have_thermal_stop = 0;
-	int have_slpi = 0, have_slpi_step = 0, have_slpi_keep = 0, have_sns = 0, have_usb_gadget = 0;
+	int have_slpi = 0, have_slpi_step = 0, have_slpi_keep = 0, have_sns = 0, have_usb_gadget = 0, have_hdb_screen = 0, have_hdb_usb_log = 0;
 	int have_cycles = 0;
 	int have_cpufreq = 0, have_dvfs = 0, have_startup = 0, have_startup_khz = 0;
 
@@ -2979,6 +2979,18 @@ thyme_bootargs_ok(const struct payload_info *pi)
 				return 0;
 			}
 			have_usb_gadget = 1;
+		} else if (starts_with(c, "hdb_screen=")) {
+			if (have_hdb_screen || !arg_is(v, end, "1")) {
+				print("thyme: hdb_screen= takes one value 1\n");
+				return 0;
+			}
+			have_hdb_screen = 1;
+		} else if (starts_with(c, "hdb_usb_log=")) {
+			if (have_hdb_usb_log || !arg_is(v, end, "1")) {
+				print("thyme: hdb_usb_log= takes one value 1\n");
+				return 0;
+			}
+			have_hdb_usb_log = 1;
 		}
 		c = end;
 	}
