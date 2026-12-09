@@ -614,6 +614,35 @@ cpufreq_startup_khz=905000 thermal_stop=70 thermal_battery_stop=50 slpi=1`,
   (`result: returned 1441823 0`), and `./xl reboot` + ADB confirmed stock Android
   (`thyme`, `sys.boot_completed=1`).
 
+### Full 7/7 USB Lockdown E2E on unified 7-core build (2026-12-10)
+
+Verified all 7 native USB services in a single 210 s RAM-only session on the
+unified default artifacts (`out/thyme/loader.efi` `ee415b0b...`, default XNU
+kernel `a137177d...`, `root-usb-lockdown.apfs` `4d5933ad...`,
+`system-hdb-20F66.apfs`) with 7 cores (`bootcpu=7 cpus=7 gpu=1
+thermal_battery_stop=50 usb_gadget=2 hdb_screen=1 hdb_usb_log=1`,
+`out/thyme/usb-7of7.path`, `logs/thyme-20261210/thyme-usb-7of7.*`):
+- **Early boot (`t = +0.8..+9.8 s`)**: `usbmuxd ListDevices`
+  (`thyme-usb-5b5078d6be63929c69d1`), Lockdown `Pair` + `ValidatePair` +
+  mutual-TLS 1.2 (`ECDHE-RSA-AES256-GCM-SHA384`), `diagnostics_relay` (62080,
+  `InvalidMuxFrames=0`), RAM `AFC` (62081, `Model=Xiaomi Mi 10S`, 45 B R/W/remove
+  round-trip), and `syslog_relay` (62084, 3,725 B / 32 live kernel lines) all
+  passed.
+- **Post-SpringBoard / `lsd` (`t = +102.5..+103.8 s`)**:
+  - **`com.apple.mobile.screenshotr` (62083)**: captured a crisp full-color
+    **1080×2400 iOS 16.5 SpringBoard Home Screen PNG** (`2,358,887` bytes,
+    showing `1:00`, `THURSDAY 10`, PM8150B `100%` charging indicator, widgets,
+    and dock; archived at `logs/thyme-20261210/thyme-usb-homescreen.png`).
+  - **`com.apple.mobile.installation_proxy` (62082)**: passed on first attempt
+    after `lsd` registration — `Install` mutation rejected with
+    `Error=PermissionDenied`, `Lookup` matched `com.apple.Preferences`
+    (`/Applications/Preferences.app`, excluding missing IDs), and `Browse`
+    (`ApplicationType=Any`) returned **`Total=172`** registered iOS apps with
+    `Status=Complete`.
+- **Recovery**: clean return (`1,441,823` bytes in `logdump`), automatic
+  cold-reboot back to stock Android verified via ADB (`thyme`,
+  `sys.boot_completed=1`).
+
 ## QCA6390 Bluetooth
 
 Add `umi_bt=1` to boot iOS with the QCA6390 Bluetooth transport. The

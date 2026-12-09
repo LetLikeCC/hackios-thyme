@@ -19,12 +19,11 @@
 | Wi-Fi 与局域网调试 | QCA6390 PCIe/ath11k 扫描、WPA2-PSK 入网、IPv4、HTTPS 200 与干净停机；局域网公钥 SSH / SFTP 调试畅通 |
 | 蓝牙 | QCA6390 3 Mbaud H4 通道、BlueTool 初始化与 A2DP 短音播放通过（播放后界面保持响应） |
 | SLPI 传感器与 HID 桥接 | Hexagon SLPI DSP（`pil_slpi_region@88c00000`，TrustZone PIL 启动与干净下电）、GLINK/QRTR/FastRPC、73 次 SNS QMI 响应 0 错误；加速度计、陀螺仪、磁力计、前后光感与气压计全部出真值；`backboardd` 虚拟 HID 服务（`overlays/userland/src/inject.c`）已完成端到端实测，独立外部 iOS `IOHIDEventSystemClient` 客户端实收 ACCEL / GYRO / COMPASS / ALS 实时事件 |
-| 原生 USB、`usbmux` 与 Lockdown | UEFI → XNU 显式 DWC_usb31 交接（`fastboot oem run-no-usb`、`hakios.thyme_usb.c` + `hakios.thyme_usbmux.c`），Windows 系统自带 WinUSB 免驱识别（`VID 0x1209 / PID 0x0001`），实测通过 USB 2.0 高速 512B 双向 Bulk 环回（`usb_gadget=1`，768 次传输 / 329 KB 零错误）、`usbmux` v2 协议握手（`usb_gadget=2`），以及经 `tools/usbmux-winusb.py` 的用户态 `lockdown-usb` 全链路：`QueryType`/`GetValue`、设备端 2048-bit RSA 密钥、`Pair`/`ValidatePair` 与双向 TLS 1.2（`ECDHE-RSA-AES256-GCM-SHA384`）、`diagnostics_relay`（零错包）、RAM `AFC` 文件读写回环、`syslog_relay` 实时内核日志流（`hdb_usb_log=1`）与 `screenshotr` 1080×2400 PNG 真机截图（`hdb_screen=1`）；退出时干净停机并自动重启恢复 Android |
+| 原生 USB、`usbmux` 与 Lockdown | UEFI → XNU 显式 DWC_usb31 交接（`fastboot oem run-no-usb`、`hakios.thyme_usb.c` + `hakios.thyme_usbmux.c`），Windows 系统自带 WinUSB 免驱识别（`VID 0x1209 / PID 0x0001`），实测通过 USB 2.0 高速 512B 双向 Bulk 环回（`usb_gadget=1`，768 次传输 / 329 KB 零错误）、`usbmux` v2 协议握手（`usb_gadget=2`），以及 7 核下经 `tools/usbmux-winusb.py` 的用户态 `lockdown-usb` **全 7/7 服务**：`QueryType`/`GetValue`、设备端 2048-bit RSA 密钥、`Pair`/`ValidatePair` 与双向 TLS 1.2（`ECDHE-RSA-AES256-GCM-SHA384`）、`diagnostics_relay`（零错包）、RAM `AFC` 文件读写回环、`syslog_relay` 实时内核日志流（`hdb_usb_log=1`）、`screenshotr` 1080×2400 SpringBoard 主屏 PNG 截图（`hdb_screen=1`）与 `installation_proxy`（`Browse` 172 个已注册应用、`Lookup` 与 `Install` 拒绝安全边界）；退出时干净停机并自动重启恢复 Android |
 
 ### 尚未完成 / 待验证项
 
 - **充电控制**：PM8150B FG Gen4 电池电量与温度遥测已打通，主动充放电策略仍由既有固件接管。
-- **其余 USB 扩展服务（`installation_proxy`）**：Lockdown、双向 TLS 1.2、Diagnostics Relay、RAM AFC、实时 `syslog_relay` 与 `screenshotr` PNG 截图均已实机验收；`installation_proxy` 待 SpringBoard/`lsd` 完整就绪后复验权限与返回。
 - **相机、蜂窝网络、GNSS 定位与长待机功耗**：待逐项在真机上完成独立验收。
 - **GPU 状态残留说明**：部分 GPU 运行结束后，TrustZone/GPU 状态可能需要重启一次后再进行下一轮 GPU 测试。
 
