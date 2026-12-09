@@ -11,7 +11,14 @@ export XL_KERNEL="$OUT/xnu/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.
 export XL_LOADER="$OUT/loader.efi"
 export UEFI_TARGET=umi FD_BASE=0x9FC00000 FD_SIZE=0x300000 PAYLOAD_BASE=0xF0000000
 export DTB="${DTB:-$DEVICE_DIR/prebuilt/device-tree.dtb}"
-export UEFI_FD="${UEFI_FD:-$ROOT/Mu-Silicium/Build/umiPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd}"
+if [ -z "${UEFI_FD:-}" ]; then
+  if [ -f "$ROOT/Mu-Silicium/Build/umiPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd" ]; then
+    UEFI_FD="$ROOT/Mu-Silicium/Build/umiPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd"
+  else
+    UEFI_FD="$DEVICE_DIR/../../legacy/prebuilt/uefi_sm8250/SILICIUM_UEFI.fd"
+  fi
+fi
+export UEFI_FD
 # boot.args is a shell-free list; '#' starts a comment there and is dropped here, so the
 # file can carry notes without them reaching the loader (which checks every argument).
 boot_args() { sed -e 's/#.*//' "$1" | tr -s ' \n' ' ' | sed -e 's/^ //;s/ $//'; }

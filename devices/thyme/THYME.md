@@ -587,6 +587,33 @@ Isolated build `out/thyme/thermal-7core.path` (`efi/loader.efi` `064cb3be...`,
 - **Recovery**: both runs ended with clean timer return (`result: returned 1441823 0`),
   `./xl reboot`, and ADB-verified return to stock Android (`thyme`, `sys.boot_completed=1`).
 
+### Unified default artifacts & 7-core + SLPI HID composite regression (2026-12-10)
+
+Verified `prepare.py verify` and zero overlay drift against `out/thyme/xnu`, then
+rebuilt the default artifacts cleanly via `build-loader.sh` and `build-kernel.sh`
+(including QCA6390 Bluetooth & Wi-Fi firmware tables, SLPI DSP, native USB/usbmux
++ debug sysctls, `6f7bcfcc` DVFS tuning, and `8551993e` battery thermal guard):
+- Default `out/thyme/loader.efi`: `ee415b0bd7c6cb424df30a2cce19518177a6d083bd4e995d233fb209d3613a63`
+- Default `mach.development.bcm2837`: `a137177dec0467a095755411080c64ed39ae3b7c020c372fa924d9e7c3b61b63`
+
+Verified on real Mi 10S hardware in a 150 s **composite 7-core + SLPI HID + GPU
+desktop** RAM-only session (`bootcpu=7 cpus=7 fb_scan=1 umi_touch=1 gpu=1
+fb_filter=0 umi_keys=1 pmic_fg=1 cpufreq=1 cpufreq_dvfs=1 cpufreq_startup=120
+cpufreq_startup_khz=905000 thermal_stop=70 thermal_battery_stop=50 slpi=1`,
+`out/thyme/unified-7core-slpi.path`, `logs/thyme-20261210/thyme-unified-7core-slpi.*`):
+- **All 7 non-UEFI cores** (`3 Silver + 3 Gold + 1 Prime`) online with startup
+  ceiling releasing cleanly at 120 s; 1-minute peak temperatures stayed at
+  **`43.0 °C` and `41.1 °C`** (`slowed 0 times`, `thermal_battery_stop=50` armed
+  with 2000 ms debounce).
+- **SLPI DSP + `backboardd` HID bridge**: SLPI brought up cleanly (`node 9, 8
+  services`), `backboardd [OrientationDevice]` attached to `SpringBoard`
+  (`setInterruptEventThresholds:1.9`), and external `hid_sensor_probe` received
+  **346 accel / 346 gyro / 1,025 compass / 7 ALS** live HID events over 25 s.
+- **Clean teardown & recovery**: Adreno 650 entered GMU `slumber` and released
+  TrustZone zap shader, TrustZone shut down SLPI cleanly, timer returned
+  (`result: returned 1441823 0`), and `./xl reboot` + ADB confirmed stock Android
+  (`thyme`, `sys.boot_completed=1`).
+
 ## QCA6390 Bluetooth
 
 Add `umi_bt=1` to boot iOS with the QCA6390 Bluetooth transport. The
