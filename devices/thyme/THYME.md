@@ -688,8 +688,37 @@ on real Mi 10S hardware across two 7-core (`cpus=7`) RAM-only sessions:
     `error=0` (`capture finished error=0`).
 - **Recovery**: both runs returned cleanly (`result: returned 1441823 0`),
   rebooted via `./xl reboot`, and ADB confirmed stock Android (`thyme`,
-  `sys.boot_completed=1`). Live iOS `Camera.app` (`cam=5 cam_real=1`) preview
-  integration remains the next camera step.
+  `sys.boot_completed=1`).
+
+### iOS userspace camera streaming (`cam=5 cam_real=1`) & `AVFlashlight` (`torch=3`) (2026-12-11)
+
+Verified the full iOS userspace camera and flashlight pipeline on the unified
+default 7-core build (`out/thyme/loader.efi` `c10432ed...`, default XNU kernel
+`3ff9dcce...`, isolated companion `out/thyme/cam5-torch3.path`
+`root-cam5-torch3.apfs` `2ea113f9...`, 150 s RAM-only session,
+`logs/thyme-20261211/thyme-cam5-torch3.*`):
+- **`torch=3` (`AVFlashlight` → `mediaserverd` → `/dev/hakios-torch` → `PM8150L`)**:
+  armed with `torch_max_s=5` (125 mA/ch cap); `torch_test` drove the LED on at
+  25% (`250/1000`, battery `25 °C`) for 2.02 s (`182.048→184.065 s`) and turned
+  it cleanly off (`enable 0000, channels 0000, target 0000 (dark)`).
+- **`AVFoundation` / `mediaserverd` (`libhakios.media.dylib`)**: created the
+  dual-stream virtual camera device (`Back Camera` + `Front Camera`) over
+  `/dev/hakios-camera`.
+- **Rear `S5KHMX` 27 MP + `AK7377` VCM (`camera_test raw 30 sensor 1`)**:
+  initialized `AK7377` lens motor at CCI `0x18` (`control 0, position 0x4800`
+  read back), identified `S5KHMX ID 0x1ad0` (`rev 0xa000`), streamed `6016×4512`
+  (`33.9 MB/frame`) with live AE (**73 frames done, 34 given**), demosaiced a
+  `3008×2256 NV12` picture (`10.18 MB` in `1297.7 ms`), and released all 3 rear
+  supplies (`error=0`).
+- **Live Rear → Front Switch (`camera_test raw 30 sensor 2`, `S5K3T2`)**:
+  identified `S5K3T2 ID 0x3142`, streamed `1280×720` (**30/30 frames, 0 skipped,
+  2.6 s**; 32 done, 31 given; `1.15 MB` frame copied in `270 us`), converged
+  live AE/AWB (`11.70 ms/3.0x → 22.47 ms/16.0x`, `wb 1.19/1.53`), exported
+  `640×360 NV12` via `./xl camera` (`thyme-cam5-torch3.png`, 401 KB), and
+  released all 4 front rails (`error=0`).
+- **Thermal & recovery**: peak 1-min temp `44.9 °C` (`slowed 0 times`), clean
+  timer return (`result: returned 1441823 0`), `./xl reboot`, and ADB-verified
+  recovery to stock Android (`thyme`, `sys.boot_completed=1`).
 
 ## QCA6390 Bluetooth
 
