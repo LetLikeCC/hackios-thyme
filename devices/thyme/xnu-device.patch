@@ -15,7 +15,7 @@
  bsd/dev/hakios.buttons.c	standard
  bsd/dev/hakios.battery.c	standard
  bsd/dev/hakios.ufs.c	standard
-@@ -639,3 +647,11 @@
+@@ -639,3 +647,13 @@
  bsd/skywalk/packet/pbufpool.c			optional skywalk
  bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
  bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
@@ -27,6 +27,8 @@
 +bsd/dev/hakios.thyme_slpi.c	standard
 +bsd/dev/hakios.thyme_usb.c	standard
 +bsd/dev/hakios.thyme_usbmux.c	standard
++bsd/dev/hakios.thyme_umi_camera.c	standard
++bsd/dev/hakios.thyme_camera_dma.c	standard
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -149,6 +149,7 @@
@@ -399,3 +401,31 @@
 +	PE_parse_boot_argn("hdb_usb_log", &hdb_usb_log, sizeof(hdb_usb_log));
 +}
 +STARTUP(OSLOG, STARTUP_RANK_SECOND, hakios_hdb_kmsg_init);
+--- a/bsd/conf/Makefile.arm64
++++ b/bsd/conf/Makefile.arm64
+@@ -1,3 +1,8 @@
++# Camera probe runs on a kernel thread without a userspace SIMD context.
++hakios.camera.o_CFLAGS_ADD += -mgeneral-regs-only
++hakios.thyme_umi_camera.o_CFLAGS_ADD += -mgeneral-regs-only
++hakios.thyme_camera_dma.o_CFLAGS_ADD += -mgeneral-regs-only
++
+ ######################################################################
+ #BEGIN  Machine dependent Makefile fragment for arm
+ ######################################################################
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -80,6 +80,14 @@ io_map_init(void)
+ }
+ STARTUP(KMEM, STARTUP_RANK_LAST, io_map_init);
+ 
++/* UMI camera diagnostics must not overrun the permanent MMIO window. */
++uint64_t umi_camera_iomap_free(void);
++uint64_t
++umi_camera_iomap_free(void)
++{
++	return io_submap && io_submap->size < IO_MAP_SIZE ? IO_MAP_SIZE - io_submap->size : 0;
++}
++
+ /*
+  * Allocate and map memory for devices that may need to be mapped before
+  * Mach VM is running. Allows caller to specify mapping protection

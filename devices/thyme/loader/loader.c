@@ -2707,7 +2707,8 @@ static const char *const thyme_boot_args[] = {
 	"umi_touch=", "umi_keys=", "umifts_scan=", "thyme=", "pmic_fg=",
 	"cpufreq=", "cpufreq_dvfs=", "cpufreq_cycles=", "cpufreq_startup=", "cpufreq_startup_khz=", "thermal=", "thermal_passive=", "thermal_stop=", "thermal_battery_stop=", "fb_scan=", "fb_filter=", "fb_threads=", "gpu=", "metal=",
 	"adreno=", "adreno_pause=", "adreno_fine=", "adreno_return=",
-	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "usb_gadget=", "hdb_screen=", "hdb_usb_log=", "bootargs_loose=",
+	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "usb_gadget=", "hdb_screen=", "hdb_usb_log=",
+	"torch=", "torch_secs=", "torch_max_s=", "cam=", "cam_real=", "cam_sensor=", "cam_mode=", "cam_after=", "cam_keep_mb=", "cam_ois_probe=", "cam_focus=", "cam_shutter=", "cam_gain=", "cam_frame_lines=", "bootargs_loose=",
 };
 
 /* A decimal number in [lo, hi]; no sign, no spaces, nothing else. */
@@ -2771,6 +2772,7 @@ thyme_bootargs_ok(const struct payload_info *pi)
 	int gpu = 0, metal = 0, loose = 0, have_bt = 0, have_bt_probe = 0, have_bt_baud = 0;
 	int have_thermal = 0, thermal_disabled = 0, have_thermal_passive = 0, have_thermal_stop = 0, have_thermal_battery_stop = 0;
 	int have_slpi = 0, have_slpi_step = 0, have_slpi_keep = 0, have_sns = 0, have_usb_gadget = 0, have_hdb_screen = 0, have_hdb_usb_log = 0;
+	int have_torch = 0, have_cam = 0, have_cam_mode = 0, have_cam_sensor = 0, have_cam_ois = 0;
 	int have_cycles = 0;
 	int have_cpufreq = 0, have_dvfs = 0, have_startup = 0, have_startup_khz = 0;
 
@@ -2997,6 +2999,36 @@ thyme_bootargs_ok(const struct payload_info *pi)
 				return 0;
 			}
 			have_hdb_usb_log = 1;
+		} else if (starts_with(c, "torch=")) {
+			if (have_torch || !arg_number(v, end, 0, 3)) {
+				print("thyme: torch= takes one value 0..3\n");
+				return 0;
+			}
+			have_torch = 1;
+		} else if (starts_with(c, "cam=")) {
+			if (have_cam || !arg_number(v, end, 0, 7)) {
+				print("thyme: cam= takes one value 0..7\n");
+				return 0;
+			}
+			have_cam = 1;
+		} else if (starts_with(c, "cam_mode=")) {
+			if (have_cam_mode || !arg_number(v, end, 0, 6)) {
+				print("thyme: cam_mode= takes one value 0..6\n");
+				return 0;
+			}
+			have_cam_mode = 1;
+		} else if (starts_with(c, "cam_sensor=")) {
+			if (have_cam_sensor || (!arg_is(v, end, "rear") && !arg_is(v, end, "wide") && !arg_is(v, end, "front"))) {
+				print("thyme: cam_sensor= takes rear, wide, or front\n");
+				return 0;
+			}
+			have_cam_sensor = 1;
+		} else if (starts_with(c, "cam_ois_probe=")) {
+			if (have_cam_ois || !arg_number(v, end, 0, 1)) {
+				print("thyme: cam_ois_probe= takes 0 or 1\n");
+				return 0;
+			}
+			have_cam_ois = 1;
 		}
 		c = end;
 	}
