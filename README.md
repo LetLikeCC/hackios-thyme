@@ -20,11 +20,12 @@ Experimental research software, verified on a real Xiaomi Mi 10S in **RAM-only**
 | Bluetooth | QCA6390 3 Mbaud H4 transport, BlueTool bring-up, A2DP short audio playback verified with UI remaining responsive |
 | SLPI Sensors & HID Bridge | Hexagon SLPI DSP (`pil_slpi_region@88c00000`, TrustZone PIL start & clean shutdown), GLINK/QRTR/FastRPC, 73 SNS QMI responses (0 errors); live accelerometer, gyroscope, magnetometer, front/rear ALS, and barometer; `backboardd` virtual HID services (`overlays/userland/src/inject.c`) verified end-to-end with external iOS `IOHIDEventSystemClient` receiving live ACCEL / GYRO / COMPASS / ALS events |
 | Native USB & `usbmux` / Lockdown | Explicit UEFI → XNU DWC_usb31 handoff (`fastboot oem run-no-usb`, `hakios.thyme_usb.c` + `hakios.thyme_usbmux.c`), driverless Windows inbox WinUSB (`VID 0x1209 / PID 0x0001`), verified USB 2.0 HS 512 B bulk loopback (`usb_gadget=1`, 768 transfers / 329 KB each way, 0 errors), `usbmux` v2 wire handshake (`usb_gadget=2`), and **all 7/7 userspace `lockdown-usb` services** over `tools/usbmux-winusb.py` on 7 cores: `QueryType`/`GetValue`, on-device 2048-bit RSA `Pair`/`ValidatePair` + mutual-TLS 1.2 (`ECDHE-RSA-AES256-GCM-SHA384`), `diagnostics_relay` (`InvalidMuxFrames=0`), RAM `AFC` DeviceInfo + file R/W round-trip, live `syslog_relay` kernel log streaming (`hdb_usb_log=1`), live `screenshotr` 1080×2400 SpringBoard Home Screen PNG capture (`hdb_screen=1`), and `installation_proxy` (`Browse` 172 registered apps, `Lookup`, `Install` → `PermissionDenied`); clean DWC3 quiesce & auto-reboot back to Android |
+| Camera & Torch | Kona CamCC + CSIPHY + CSID480 + IFE-lite48x + SMMU DMA (`hakios.camera.c`, `hakios.thyme_umi_camera.c`, `hakios.thyme_camera_dma.c`, `hakios.torch.c`, `umi_rpmh.c`); verified on 7 cores: `PM8150L` flash module read-only ID & temp alarm (`torch=1`), rear **`S5KHMX`** 3008×2256 MIPI RAW10 capture (`cam=7 cam_mode=3`), and front **`S5K3T2`** (`ID 0x3142`) 1280×720 MIPI RAW10 capture (`ecc=0, crc=0, SMMU=0/0`, all 4 rails released cleanly, decoded PNG via `xl camera`) |
 
 ### Not Yet Working / Pending Verification
 
 - **Charging control**: battery telemetry works (PM8150B FG Gen4), while active charging policy remains with existing firmware.
-- **Camera, cellular, GNSS & long standby**: pending per-subsystem verification on this device.
+- **iOS `Camera.app` live preview, cellular, GNSS & long standby**: rear `S5KHMX` and front `S5K3T2` hardware RAW10 capture and `torch=1` are verified; interactive `cam=5 cam_real=1` Camera.app preview, cellular, GNSS, and long standby remain pending.
 - **GPU cold-reset caveat**: after a GPU session, TrustZone/GPU state may require a reboot before another GPU-enabled run.
 
 ## Acknowledgements

@@ -643,6 +643,54 @@ thermal_battery_stop=50 usb_gadget=2 hdb_screen=1 hdb_usb_log=1`,
   cold-reboot back to stock Android verified via ADB (`thyme`,
   `sys.boot_completed=1`).
 
+### Camera subsystem (`S5KHMX` rear + `S5K3T2` front + `PM8150L` torch) (2026-12-10)
+
+Integrated the Mi 10S (`thyme`) camera and PM8150L flash/torch stack from
+`printlndarling/hakios-thyme`:
+- Kernel overlays: `bsd/dev/hakios.camera.c`, `bsd/dev/hakios.thyme_umi_camera.c`,
+  `bsd/dev/hakios.thyme_camera_dma.c`, `bsd/dev/hakios.torch.c`, and
+  `bsd/dev/umi_rpmh.c` (`umi_rpmh_camera_vreg()` with `hakios_rsc_lock`).
+- `xnu-device.patch` (`PATCH_REVERSE_CHECK_OK`, `prepare.py verify` passed):
+  registers `hakios.thyme_umi_camera.c` and `hakios.thyme_camera_dma.c`, adds
+  `-mgeneral-regs-only` in `bsd/conf/Makefile.arm64`, and exports
+  `umi_camera_iomap_free()` from `osfmk/arm/io_map.c`.
+- `loader/loader.c`: whitelists `torch=0..3`, `cam=0..7`, `cam_mode=0..6`,
+  `cam_sensor=rear|wide|front`, `cam_ois_probe=0|1`, and timing/exposure args.
+- Imported `tools/umi-camsensor-v2.py` to export local `RWCTAB02` sensor tables
+  (`camera-s5khmx-v3.tab`, `camera-s5khmx-v19.tab`, `camera-s5k3t2.tab`, kept
+  out of Git) from this phone's `/vendor/lib64/camera/com.qti.sensormodule.*`.
+
+Isolated build `out/thyme/cam-bringup.path` (`efi/loader.efi` `e509b275...`,
+`kernel.cam` `3ff9dcce...`, `root-cam.apfs` `0331f1de...`; subsequently synced
+to default `out/thyme/loader.efi` `c10432ed...` and default XNU kernel) verified
+on real Mi 10S hardware across two 7-core (`cpus=7`) RAM-only sessions:
+- **Test 1 — Rear main `S5KHMX` + `PM8150L` `torch=1`** (`torch=1 cam=7
+  cam_mode=3 cam_after=15 cam_ois_probe=1`, 90 s,
+  `logs/thyme-20261210/thyme-cam-rear-s5khmx.*`):
+  - `torch=1`: identified PM8150L flash LED module (`channel 97`, `type 0x18`,
+    `subtype 0x4`, `rev 0`) and PMIC temperature alarm (`channel 75`, `stage 0`)
+    read-only.
+  - `cam=7`: captured a full **3008×2256 MIPI RAW10** frame (`stride 3760`,
+    Bayer GRBG, 17 MB `camera.raw` decoded via `tools/camraw.py` to
+    `thyme-cam-rear-s5khmx-0.png`); center 40,000-pixel sample confirmed live
+    sensor data (`min=0, max=1013, mean=115.45, std=178.51`, 181 unique 10-bit
+    levels).
+- **Test 2 — Front `S5K3T2`** (`cam=7 cam_sensor=front cam_mode=2 cam_after=60`,
+  95 s, `logs/thyme-20261210/thyme-cam-front-s5k3t2.*`):
+  - Identified **`S5K3T2 ID 0x3142`** on front CCI, programmed mode 2
+    (`1280×720`, 281+66 writes verified by readback), brought up Kona ISP
+    (`IFE=0x10000001`, `bus=0x20000000`, `CSID=0x20000001`), locked `camcc PLL0`
+    at `1200 MHz`, configured 4-lane D-PHY on `CSIPHY 4` + `SMMU CB6` (`SID 0x800`),
+    and captured **1,152,000 exact DMA bytes** (`909` CSID packets, **`ecc=0`,
+    `crc=0`, `SMMU=0/0`, `guards=1`, `fault=0`**).
+  - Decoded via `./xl camera` (`thyme-cam-front-s5k3t2-0.png`, visually showing
+    ceiling light fixtures in the room); all 4 front power rails released with
+    `error=0` (`capture finished error=0`).
+- **Recovery**: both runs returned cleanly (`result: returned 1441823 0`),
+  rebooted via `./xl reboot`, and ADB confirmed stock Android (`thyme`,
+  `sys.boot_completed=1`). Live iOS `Camera.app` (`cam=5 cam_real=1`) preview
+  integration remains the next camera step.
+
 ## QCA6390 Bluetooth
 
 Add `umi_bt=1` to boot iOS with the QCA6390 Bluetooth transport. The

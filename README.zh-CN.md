@@ -20,11 +20,12 @@
 | 蓝牙 | QCA6390 3 Mbaud H4 通道、BlueTool 初始化与 A2DP 短音播放通过（播放后界面保持响应） |
 | SLPI 传感器与 HID 桥接 | Hexagon SLPI DSP（`pil_slpi_region@88c00000`，TrustZone PIL 启动与干净下电）、GLINK/QRTR/FastRPC、73 次 SNS QMI 响应 0 错误；加速度计、陀螺仪、磁力计、前后光感与气压计全部出真值；`backboardd` 虚拟 HID 服务（`overlays/userland/src/inject.c`）已完成端到端实测，独立外部 iOS `IOHIDEventSystemClient` 客户端实收 ACCEL / GYRO / COMPASS / ALS 实时事件 |
 | 原生 USB、`usbmux` 与 Lockdown | UEFI → XNU 显式 DWC_usb31 交接（`fastboot oem run-no-usb`、`hakios.thyme_usb.c` + `hakios.thyme_usbmux.c`），Windows 系统自带 WinUSB 免驱识别（`VID 0x1209 / PID 0x0001`），实测通过 USB 2.0 高速 512B 双向 Bulk 环回（`usb_gadget=1`，768 次传输 / 329 KB 零错误）、`usbmux` v2 协议握手（`usb_gadget=2`），以及 7 核下经 `tools/usbmux-winusb.py` 的用户态 `lockdown-usb` **全 7/7 服务**：`QueryType`/`GetValue`、设备端 2048-bit RSA 密钥、`Pair`/`ValidatePair` 与双向 TLS 1.2（`ECDHE-RSA-AES256-GCM-SHA384`）、`diagnostics_relay`（零错包）、RAM `AFC` 文件读写回环、`syslog_relay` 实时内核日志流（`hdb_usb_log=1`）、`screenshotr` 1080×2400 SpringBoard 主屏 PNG 截图（`hdb_screen=1`）与 `installation_proxy`（`Browse` 172 个已注册应用、`Lookup` 与 `Install` 拒绝安全边界）；退出时干净停机并自动重启恢复 Android |
+| 相机与闪光灯 | Kona CamCC + CSIPHY + CSID480 + IFE-lite48x + SMMU DMA（`hakios.camera.c`、`hakios.thyme_umi_camera.c`、`hakios.thyme_camera_dma.c`、`hakios.torch.c`、`umi_rpmh.c`）；7 核真机已实测：`PM8150L` 闪光灯只读识别与温度报警（`torch=1`）、后置主摄 **`S5KHMX`** `3008×2256` MIPI RAW10 实拍（`cam=7 cam_mode=3`）与前置 **`S5K3T2`**（`ID 0x3142`）`1280×720` MIPI RAW10 实拍（`ecc=0, crc=0, SMMU=0/0`，四路电源轨零错释放，`xl camera` 自动解码出图） |
 
 ### 尚未完成 / 待验证项
 
 - **充电控制**：PM8150B FG Gen4 电池电量与温度遥测已打通，主动充放电策略仍由既有固件接管。
-- **相机、蜂窝网络、GNSS 定位与长待机功耗**：待逐项在真机上完成独立验收。
+- **iOS `Camera.app` 实时预览、蜂窝网络、GNSS 定位与长待机功耗**：后置 `S5KHMX` 与前置 `S5K3T2` 硬件 RAW10 实拍及 `torch=1` 已验收；`cam=5 cam_real=1` 相机应用交互预览、蜂窝、GNSS 与长待机功耗待逐项验收。
 - **GPU 状态残留说明**：部分 GPU 运行结束后，TrustZone/GPU 状态可能需要重启一次后再进行下一轮 GPU 测试。
 
 ## 致谢
