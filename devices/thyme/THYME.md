@@ -720,6 +720,44 @@ default 7-core build (`out/thyme/loader.efi` `c10432ed...`, default XNU kernel
   timer return (`result: returned 1441823 0`), `./xl reboot`, and ADB-verified
   recovery to stock Android (`thyme`, `sys.boot_completed=1`).
 
+### 90 Hz OLED TE refresh, 12-bit DCS brightness, 65 s lock/wake standby & Wi-Fi survival (2026-12-13)
+
+Integrated Mi 10S OLED display control from `printlndarling/hakios-thyme`:
+- `bsd/dev/hakios.display.c`: 12-bit DCS `0x51` brightness (`kern.hakios.brightness`),
+  OLED lock blanking (`kern.hakios.backlight_factor`), and 60/90 Hz TE-synced
+  panel timing (`fb_hz=60|90`, `panel_seq=0|1`, `fb_te_sync=0|1`) with
+  `hakios_display_scan_start()` / `hakios_display_wait_lines()` shims for
+  `MiniIOMobileFramebuffer.cpp` (zero `xnu-device.patch` changes needed).
+- `bsd/dev/umi_touch.c`: invokes `hakios_brightness_init()` alongside touch bring-up.
+- `loader/loader.c`: whitelists `fb_hz=60|90`, `fb_te_sync=0|1`, and `panel_seq=0|1`.
+- `overlays/userland/src/inject.c`: adds `thyme_brightness_fixes()` hooking
+  `BKDisplayBrightnessController` and `BrightnessSystemInternal`
+  (`DisplayBrightness`, `DisplayBrightnessFactorWithFade`, `DisplayBrightnessFactor`)
+  to drive `kern.hakios.brightness` and `kern.hakios.backlight_factor` in `backboardd`.
+
+Isolated build `out/thyme/lockwake-90hz.path` (`efi/loader.efi` `57a4245d...`,
+`kernel.lockwake` `1b1d564d...`, `libhakios.dylib` `1e68a77b...`,
+`root-lockwake.apfs` `8ab57f12...`) verified in a 175 s 7-core (`cpus=7`)
+RAM-only session (`fb_scan=1 fb_hz=90 wifi=1 thermal_battery_stop=50`,
+`logs/thyme-20261213/thyme-lockwake-90hz.*`):
+- **Native 90 Hz TE refresh**: initial boot TE measured `60.633 Hz`; auto-probed
+  Panel 0A (`seq=0`) → fell back to **Panel 0B (`seq=1`, `2f 0x2`)** and locked
+  real hardware `INTF_1` TE at **`90.850 Hz`** (`1,553` phase lines, DMA idle
+  after `1,198`, framebuffer rate `90 Hz`, staged copy `1,491 us`).
+- **12-bit DCS `0x51` brightness & `backboardd` hooks**: `THYME brightness hooks
+  installed`; brightness ready at `600 permille -> level 2489 (ok)` and slider
+  writes (`500 permille -> level 2088 (ok)`) landed cleanly.
+- **65 s locked OLED blanking & wake**: `rwtouch button lock` triggered
+  `BrightnessSystemInternal` `factor=0.000 -> DCS 0x51 level 0 (ok)` (OLED
+  pitch-black blanked) and held `factor=0` across 65 s standby; PM8150B battery
+  current dropped from `535–727 mA` (screen lit) to **`121–278 mA`** (locked
+  OLED off), SoC `37.2–44.6 °C`, battery `21.0–22.0 °C`, `throttles=0`. Pressing
+  lock again immediately restored `factor=1000 -> DCS 0x51 level 2489 (ok)`.
+- **Wi-Fi survival & recovery**: QCA6390 `en0` (`e6:8b:9b:22:8a:84`) remained
+  `up running` before lock, throughout 65 s standby, and after wake, with clean
+  SMMU context 6 release on return (`result: returned 1441823 0`), `./xl reboot`,
+  and ADB-verified recovery to stock Android (`thyme`, `sys.boot_completed=1`).
+
 ## QCA6390 Bluetooth
 
 Add `umi_bt=1` to boot iOS with the QCA6390 Bluetooth transport. The

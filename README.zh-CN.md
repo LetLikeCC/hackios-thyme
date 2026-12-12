@@ -13,10 +13,10 @@
 | 子系统 | 小米 10S（`thyme`）真机已验证状态 |
 |---|---|
 | RAM 启动与回收 | UEFI + `xnuloader` → XNU（Darwin 22.5.0）**4 核、5 核与 7 核**（`cpus=7`，全部 7 颗非 UEFI 物理核 1–7）进入 iOS 16.5 SpringBoard；支持定时返回与温控有序退出，ADB 复核安全恢复原厂 Android |
-| 显示、触控与 GPU | 1080×2340 屏幕（`0x9c000000`）、ST FTS 多点触控、Adreno 650 硬件渲染（`Mesa 25.0.7; FD650`，zap 窗口 `0x8c41a000`），主屏编辑动画约 37.7 fps（`fb_filter=0`） |
+| 显示、触控与 GPU | 1080×2340 OLED 屏幕（`0x9c000000`，Panel 0B `seq=1`）、**原生 90 Hz TE 同步刷新（`90.850 Hz`，`fb_hz=90`）**、**12-bit DCS `0x51` 亮度与锁屏 OLED 真息屏**（`kern.hakios.brightness` / `backlight_factor`，65 秒息屏待机电流降至 `121–278 mA`、亮屏 `535–727 mA`，唤醒秒亮）、ST FTS 多点触控、Adreno 650 硬件渲染（`Mesa 25.0.7; FD650`，zap 窗口 `0x8c41a000`） |
 | 按键、电量计与温控 | PM8150 电源/音量键；PM8150B FG Gen4 电池遥测；**25/25** 路 TSENS 芯片温度通道有效；电池温度毛刺过滤（`>= 80 °C`）与 2000 ms 防抖 `thermal_battery_stop=`、受控被动热降频闭环（`thermal_passive=52/55`）及有序热退出均已实测通过 |
 | CPU 调频与 EPSS 周期校准 | **4/5/7 核**全三频域 EPSS 硬件周期校准（`614.4–2841.6 MHz`，稳态误差 ≤ ±0.8 ppm，7 线程满载 `236.7k blk/s`，较 4 线程 +34.5%）与 DVFS 升档阈值调优；已实测确认 Silver `row 0` 硬件地板（`403.2 MHz`）及多核满载下 Prime 硬件 LMh 钳制（`2841.6 MHz`） |
-| Wi-Fi 与局域网调试 | QCA6390 PCIe/ath11k 扫描、WPA2-PSK 入网、IPv4、HTTPS 200 与干净停机；局域网公钥 SSH / SFTP 调试畅通 |
+| Wi-Fi 与局域网调试 | QCA6390 PCIe/ath11k 扫描、WPA2-PSK 入网、IPv4、HTTPS 200、**跨 65 秒锁屏/唤醒 `en0` 在线保持**与干净停机；局域网公钥 SSH / SFTP 调试畅通 |
 | 蓝牙 | QCA6390 3 Mbaud H4 通道、BlueTool 初始化与 A2DP 短音播放通过（播放后界面保持响应） |
 | SLPI 传感器与 HID 桥接 | Hexagon SLPI DSP（`pil_slpi_region@88c00000`，TrustZone PIL 启动与干净下电）、GLINK/QRTR/FastRPC、73 次 SNS QMI 响应 0 错误；加速度计、陀螺仪、磁力计、前后光感与气压计全部出真值；`backboardd` 虚拟 HID 服务（`overlays/userland/src/inject.c`）已完成端到端实测，独立外部 iOS `IOHIDEventSystemClient` 客户端实收 ACCEL / GYRO / COMPASS / ALS 实时事件 |
 | 原生 USB、`usbmux` 与 Lockdown | UEFI → XNU 显式 DWC_usb31 交接（`fastboot oem run-no-usb`、`hakios.thyme_usb.c` + `hakios.thyme_usbmux.c`），Windows 系统自带 WinUSB 免驱识别（`VID 0x1209 / PID 0x0001`），实测通过 USB 2.0 高速 512B 双向 Bulk 环回（`usb_gadget=1`，768 次传输 / 329 KB 零错误）、`usbmux` v2 协议握手（`usb_gadget=2`），以及 7 核下经 `tools/usbmux-winusb.py` 的用户态 `lockdown-usb` **全 7/7 服务**：`QueryType`/`GetValue`、设备端 2048-bit RSA 密钥、`Pair`/`ValidatePair` 与双向 TLS 1.2（`ECDHE-RSA-AES256-GCM-SHA384`）、`diagnostics_relay`（零错包）、RAM `AFC` 文件读写回环、`syslog_relay` 实时内核日志流（`hdb_usb_log=1`）、`screenshotr` 1080×2400 SpringBoard 主屏 PNG 截图（`hdb_screen=1`）与 `installation_proxy`（`Browse` 172 个已注册应用、`Lookup` 与 `Install` 拒绝安全边界）；退出时干净停机并自动重启恢复 Android |
