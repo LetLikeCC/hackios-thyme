@@ -462,6 +462,10 @@ void umi_touch_init(void)
         return;
     }
     st.started = true;
+    {
+        extern void hakios_brightness_init(void);
+        hakios_brightness_init();
+    }
     thread_t thread;
     kern_return_t kr = kernel_thread_start(umi_touch_thread, NULL, &thread);
     if (kr == KERN_SUCCESS) thread_deallocate(thread);

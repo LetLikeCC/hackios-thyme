@@ -580,6 +580,188 @@ brightness_fixes(void)
 	method_setImplementation(method, (IMP)wait_for_als_arrival);
 }
 
+/* ---- backboardd: CoreBrightness slider & lock blanking for THYME OLED panel -------------------- */
+
+static float thyme_brightness = 0.6f;
+static float thyme_backlight_factor = 1.0f;
+static bool thyme_brightness_user_set;
+static id thyme_bk_controller;
+static unsigned thyme_brightness_logs;
+static unsigned thyme_factor_logs;
+
+static void (*orig_bk_set_brightness)(id, SEL, float, id, unsigned long long);
+static id (*orig_bsi_copy_prop)(id, SEL, id, id);
+static BOOL (*orig_bsi_set_prop)(id, SEL, id, id, id);
+
+static void
+thyme_apply_brightness(float level, const char *source)
+{
+	int permille;
+
+	if (level < 0.0f) level = 0.0f;
+	if (level > 1.0f) level = 1.0f;
+	thyme_brightness = level;
+	thyme_brightness_user_set = true;
+	if (thyme_bk_controller != NULL) {
+		*(float *)((char *)thyme_bk_controller + 0xc) = level;
+	}
+	permille = (int)(level * 1000.0f + 0.5f);
+	(void)sysctlbyname("kern.hakios.brightness", NULL, NULL, &permille, sizeof(permille));
+	if (thyme_brightness_logs < 32) {
+		thyme_brightness_logs++;
+		say("hakios: brightness (%s): %.3f -> %d permille\n", source, (double)level, permille);
+	}
+}
+
+static void
+thyme_apply_backlight_factor(float factor, const char *source)
+{
+	int permille;
+	bool edge;
+
+	if (factor < 0.0f) factor = 0.0f;
+	if (factor > 1.0f) factor = 1.0f;
+	edge = (factor <= 0.001f) != (thyme_backlight_factor <= 0.001f);
+	thyme_backlight_factor = factor;
+	permille = (int)(factor * 1000.0f + 0.5f);
+	(void)sysctlbyname("kern.hakios.backlight_factor", NULL, NULL, &permille, sizeof(permille));
+	if (thyme_factor_logs < 32 || edge) {
+		thyme_factor_logs++;
+		say("hakios: backlight factor (%s): %.3f -> %d permille\n", source, (double)factor, permille);
+	}
+}
+
+static BOOL
+my_bk_is_brightness_available(__unused id self, __unused SEL cmd)
+{
+	return YES;
+}
+
+static void
+my_bk_set_brightness(id self, SEL cmd, float level, id reason, unsigned long long options)
+{
+	thyme_bk_controller = self;
+	if (!thyme_brightness_user_set && level <= 0.001f && reason != NULL &&
+	    CFGetTypeID((CFTypeRef)reason) == CFStringGetTypeID() &&
+	    CFStringCompare((CFStringRef)reason,
+	        CFSTR("synchronizeALSPreferencesAndDisplayBrightness"), 0) == kCFCompareEqualTo) {
+		level = thyme_brightness;
+		*(float *)((char *)self + 0xc) = level;
+		orig_bk_set_brightness(self, cmd, level, reason, options);
+		return;
+	}
+	thyme_apply_brightness(level, "BKDisplayBrightnessController");
+	orig_bk_set_brightness(self, cmd, thyme_brightness, reason, options);
+}
+
+static id
+my_bsi_copy_prop(id self, SEL cmd, id key, id client)
+{
+	id result = orig_bsi_copy_prop(self, cmd, key, client);
+
+	if (key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+		if (CFStringCompare((CFStringRef)key, CFSTR("CBBrightnessControlAvailable"), 0) ==
+		    kCFCompareEqualTo) {
+			if (result != NULL) {
+				CFRelease((CFTypeRef)result);
+			}
+			return (id)CFRetain(kCFBooleanTrue);
+		}
+		if (CFStringCompare((CFStringRef)key, CFSTR("DisplayBrightness"), 0) ==
+		    kCFCompareEqualTo && result == NULL) {
+			CFStringRef key_name = CFSTR("Brightness");
+			CFNumberRef number = CFNumberCreate(NULL, kCFNumberFloatType, &thyme_brightness);
+
+			if (number != NULL) {
+				CFDictionaryRef dictionary = CFDictionaryCreate(NULL, (const void **)&key_name,
+				    (const void **)&number, 1, &kCFTypeDictionaryKeyCallBacks,
+				    &kCFTypeDictionaryValueCallBacks);
+				CFRelease(number);
+				return (id)dictionary;
+			}
+		}
+	}
+	return result;
+}
+
+static BOOL
+my_bsi_set_prop(id self, SEL cmd, id prop, id key, id client)
+{
+	BOOL ok = orig_bsi_set_prop(self, cmd, prop, key, client);
+
+	if (key != NULL && prop != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+		CFStringRef k = (CFStringRef)key;
+		CFTypeID type = CFGetTypeID((CFTypeRef)prop);
+
+		if (CFStringCompare(k, CFSTR("DisplayBrightness"), 0) == kCFCompareEqualTo) {
+			float value = -1.0f;
+			if (type == CFDictionaryGetTypeID()) {
+				const void *number = CFDictionaryGetValue((CFDictionaryRef)prop, CFSTR("Brightness"));
+				if (number != NULL && CFGetTypeID((CFTypeRef)number) == CFNumberGetTypeID()) {
+					CFNumberGetValue((CFNumberRef)number, kCFNumberFloatType, &value);
+				}
+			} else if (type == CFNumberGetTypeID()) {
+				CFNumberGetValue((CFNumberRef)prop, kCFNumberFloatType, &value);
+			}
+			if (value >= 0.0f && value <= 1.0f) {
+				thyme_apply_brightness(value, "BrightnessSystemInternal");
+				return YES;
+			}
+		} else if (CFStringCompare(k, CFSTR("DisplayBrightnessFactorWithFade"), 0) == kCFCompareEqualTo ||
+		    CFStringCompare(k, CFSTR("DisplayBrightnessFactor"), 0) == kCFCompareEqualTo) {
+			float factor = -1.0f;
+			if (type == CFNumberGetTypeID()) {
+				CFNumberGetValue((CFNumberRef)prop, kCFNumberFloatType, &factor);
+			} else if (type == CFDictionaryGetTypeID()) {
+				const void *n = CFDictionaryGetValue((CFDictionaryRef)prop, CFSTR("BrightnessFactor"));
+				if (n == NULL) n = CFDictionaryGetValue((CFDictionaryRef)prop, CFSTR("DisplayBrightnessFactor"));
+				if (n == NULL) n = CFDictionaryGetValue((CFDictionaryRef)prop, CFSTR("Factor"));
+				if (n != NULL && CFGetTypeID((CFTypeRef)n) == CFNumberGetTypeID()) {
+					CFNumberGetValue((CFNumberRef)n, kCFNumberFloatType, &factor);
+				}
+			}
+			if (factor >= 0.0f && factor <= 1.0f) {
+				thyme_apply_backlight_factor(factor, "BrightnessSystemInternal");
+				return YES;
+			}
+		}
+	}
+	return ok;
+}
+
+static IMP
+hook_objc_method(Class cls, const char *name, IMP replacement)
+{
+	Method method = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
+
+	return method != NULL ? method_setImplementation(method, replacement) : NULL;
+}
+
+static void
+thyme_brightness_fixes(void)
+{
+	int permille = 600;
+	size_t length = sizeof(permille);
+	Class controller = objc_getClass("BKDisplayBrightnessController");
+	Class internal = objc_getClass("BrightnessSystemInternal");
+
+	if (sysctlbyname("kern.hakios.brightness", &permille, &length, NULL, 0) == 0 &&
+	    permille >= 0 && permille <= 1000) {
+		thyme_brightness = (float)permille / 1000.0f;
+	}
+	(void)hook_objc_method(controller, "isBrightnessLevelControlAvailable",
+	    (IMP)my_bk_is_brightness_available);
+	orig_bk_set_brightness = (void (*)(id, SEL, float, id, unsigned long long))hook_objc_method(
+	    controller, "setBrightnessLevel:reason:options:", (IMP)my_bk_set_brightness);
+	orig_bsi_copy_prop = (id (*)(id, SEL, id, id))hook_objc_method(internal,
+	    "copyPropertyForKey:client:", (IMP)my_bsi_copy_prop);
+	orig_bsi_set_prop = (BOOL (*)(id, SEL, id, id, id))hook_objc_method(internal,
+	    "setProperty:forKey:client:", (IMP)my_bsi_set_prop);
+	say("hakios: THYME brightness hooks %s (initial %.2f)\n",
+	    orig_bk_set_brightness && orig_bsi_copy_prop && orig_bsi_set_prop ?
+	    "installed" : "INCOMPLETE", (double)thyme_brightness);
+}
+
 /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
 
 /* IOKit's HID event system, the part that has no public header on iOS (prototypes checked against 20F66) */
@@ -1392,6 +1574,7 @@ hakios_init(void)
 		 * moved the start of the event server onto the moment make_service() now knows how to
 		 * survive; not tried again since, and until it is, the five seconds stay.)
 		 */
+		thyme_brightness_fixes();
 		input_start();
 	} else if (strncmp(name, "containermanagerd", 17) == 0) {
 		container_manager_fixes();

@@ -2705,7 +2705,7 @@ static const char *const thyme_boot_args[] = {
 	"-v", "debug=", "keepsyms=", "serial=", "systrace=", "epoch=",
 	"cpus=", "bootcpu=", "loader_return_after=", "sb_delay=",
 	"umi_touch=", "umi_keys=", "umifts_scan=", "thyme=", "pmic_fg=",
-	"cpufreq=", "cpufreq_dvfs=", "cpufreq_cycles=", "cpufreq_startup=", "cpufreq_startup_khz=", "thermal=", "thermal_passive=", "thermal_stop=", "thermal_battery_stop=", "fb_scan=", "fb_filter=", "fb_threads=", "gpu=", "metal=",
+	"cpufreq=", "cpufreq_dvfs=", "cpufreq_cycles=", "cpufreq_startup=", "cpufreq_startup_khz=", "thermal=", "thermal_passive=", "thermal_stop=", "thermal_battery_stop=", "fb_scan=", "fb_filter=", "fb_threads=", "fb_hz=", "fb_te_sync=", "panel_seq=", "gpu=", "metal=",
 	"adreno=", "adreno_pause=", "adreno_fine=", "adreno_return=",
 	"wifi=", "wifi_mac=", "umi_bt=", "umi_bt_probe=", "bt_baud=", "slpi=", "slpi_step=", "slpi_keep=", "sns=", "usb_gadget=", "hdb_screen=", "hdb_usb_log=",
 	"torch=", "torch_secs=", "torch_max_s=", "cam=", "cam_real=", "cam_sensor=", "cam_mode=", "cam_after=", "cam_keep_mb=", "cam_ois_probe=", "cam_focus=", "cam_shutter=", "cam_gain=", "cam_frame_lines=", "bootargs_loose=",
@@ -2773,6 +2773,7 @@ thyme_bootargs_ok(const struct payload_info *pi)
 	int have_thermal = 0, thermal_disabled = 0, have_thermal_passive = 0, have_thermal_stop = 0, have_thermal_battery_stop = 0;
 	int have_slpi = 0, have_slpi_step = 0, have_slpi_keep = 0, have_sns = 0, have_usb_gadget = 0, have_hdb_screen = 0, have_hdb_usb_log = 0;
 	int have_torch = 0, have_cam = 0, have_cam_mode = 0, have_cam_sensor = 0, have_cam_ois = 0;
+	int have_fb_hz = 0, have_fb_te_sync = 0, have_panel_seq = 0;
 	int have_cycles = 0;
 	int have_cpufreq = 0, have_dvfs = 0, have_startup = 0, have_startup_khz = 0;
 
@@ -3029,6 +3030,24 @@ thyme_bootargs_ok(const struct payload_info *pi)
 				return 0;
 			}
 			have_cam_ois = 1;
+		} else if (starts_with(c, "fb_hz=")) {
+			if (have_fb_hz || (!arg_is(v, end, "60") && !arg_is(v, end, "90"))) {
+				print("thyme: fb_hz= takes 60 or 90\n");
+				return 0;
+			}
+			have_fb_hz = 1;
+		} else if (starts_with(c, "fb_te_sync=")) {
+			if (have_fb_te_sync || !arg_number(v, end, 0, 1)) {
+				print("thyme: fb_te_sync= takes 0 or 1\n");
+				return 0;
+			}
+			have_fb_te_sync = 1;
+		} else if (starts_with(c, "panel_seq=")) {
+			if (have_panel_seq || !arg_number(v, end, 0, 1)) {
+				print("thyme: panel_seq= takes 0 or 1\n");
+				return 0;
+			}
+			have_panel_seq = 1;
 		}
 		c = end;
 	}
