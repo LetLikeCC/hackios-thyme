@@ -1424,7 +1424,7 @@ doorbells(void)
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
-		if (who == IPCC_NOBODY) {
+		if (who == IPCC_NOBODY || ((who >> 16) != IPCC_WPSS && (who >> 16) != IPCC_AOP)) {
 			return;
 		}
 		wr(ipcc.base + IPCC_CLEAR, who);

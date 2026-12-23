@@ -766,14 +766,14 @@ hakios_display_wait_copy(uint64_t copy_ns, uint64_t limit_ns)
 	if (!hakios_display_command_mode()) {
 		return 0;
 	}
-	if (copy_ns < 500000ULL) {
-		copy_ns = 1400000ULL;
+	if (copy_ns < 200000ULL) {
+		copy_ns = 800000ULL;
 	}
 	uint64_t idle_ns = (uint64_t)(te_scan.lines > te_idle_start ? te_scan.lines - te_idle_start : 0) * te_scan.line_ns;
 	if (te_scan.frame_ns < 13000000ULL) {
-		budget = copy_ns + 100000ULL;
-		if (idle_ns > 500000ULL && budget > idle_ns - 400000ULL) {
-			budget = idle_ns - 400000ULL;
+		budget = copy_ns + 150000ULL;
+		if (idle_ns > 700000ULL && budget > idle_ns - 500000ULL) {
+			budget = idle_ns - 500000ULL;
 		}
 	} else {
 		budget = copy_ns + copy_ns / 4 + 400000ULL;
@@ -798,20 +798,32 @@ hakios_display_wait_copy(uint64_t copy_ns, uint64_t limit_ns)
 		if (elapsed >= limit_ns) {
 			return 0;
 		}
-		uint64_t ahead = 0, nap = 50000ULL;
+		uint64_t ahead = 0;
 		if (phase < te_idle_start) {
 			ahead = (uint64_t)(te_idle_start - phase) * te_scan.line_ns;
 		} else if (used >= te_scan.frame_ns || budget >= te_scan.frame_ns - used) {
 			ahead = (used < te_scan.frame_ns ? te_scan.frame_ns - used : 0) +
 			    (uint64_t)te_idle_start * te_scan.line_ns;
 		}
-		if (ahead > 400000ULL) {
-			nap = ahead - 200000ULL;
+		/* Sleep coarsely until ~900 us before the DMA-idle window to absorb XNU
+		 * timer jitter, then step in tightly with delay(10) so 90 Hz frames never
+		 * overshoot the ~2.5 ms command-mode idle window.
+		 */
+		if (ahead > 1200000ULL) {
+			uint64_t nap = ahead - 900000ULL;
+			if (nap > limit_ns - elapsed) {
+				nap = limit_ns - elapsed;
+			}
+			delay_for_interval((uint32_t)((nap + 999ULL) / 1000ULL), NSEC_PER_USEC);
+		} else if (ahead > 300000ULL) {
+			uint64_t nap = 100000ULL;
+			if (nap > limit_ns - elapsed) {
+				nap = limit_ns - elapsed;
+			}
+			delay_for_interval((uint32_t)((nap + 999ULL) / 1000ULL), NSEC_PER_USEC);
+		} else {
+			delay(10);
 		}
-		if (nap > limit_ns - elapsed) {
-			nap = limit_ns - elapsed;
-		}
-		delay_for_interval((uint32_t)((nap + 999ULL) / 1000ULL), NSEC_PER_USEC);
 	}
 }
 

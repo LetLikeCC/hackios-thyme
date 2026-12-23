@@ -5056,20 +5056,33 @@ sns_registry_upload_all(const uint8_t suid[16])
 	printf("slpi: sns: %u of %u registry groups written\n", wrote, count);
 }
 
-static void
-sns_start(void)
+static bool
+sns_ensure_lookup(uint32_t *lookup_port)
 {
 	uint32_t node = 0, port = 0;
 
-	sns_enabled = 1;
-	/* register our port with the router for this service, so that its answers come back */
-	if (sns_server(&node, &port)) {
+	if (!sns_server(&node, &port)) {
+		return false;
+	}
+	if (*lookup_port != port) {
 		struct qrtr_control lookup = { .command = QRTR_NEW_LOOKUP, .words = { SNS_SERVICE, 1, 0 } };
 
-		printf("slpi: sns: looking up service %u from our port %#x\n", SNS_SERVICE, SNS_OUR_PORT);
+		printf("slpi: sns: looking up service %u (port %u) from our port %#x\n", SNS_SERVICE, port, SNS_OUR_PORT);
 		qrtr_out_packet(QRTR_NEW_LOOKUP, SNS_OUR_PORT, node, QRTR_CONTROL, &lookup, sizeof(lookup));
+		*lookup_port = port;
 		sleep_ms(50);
 	}
+	return true;
+}
+
+static void
+sns_start(void)
+{
+	uint32_t lookup_port = 0;
+
+	sns_enabled = 1;
+	/* register our port with the router for this service, so that its answers come back */
+	(void)sns_ensure_lookup(&lookup_port);
 	/*
 	 * sns_quiet=1: the listener and the file service stay, but no SNS message
 	 * goes out. If the sensor process is disturbed by a message arriving
@@ -5090,6 +5103,13 @@ sns_start(void)
 	if (sns_start_delay != 0) {
 		printf("slpi: sns: waiting %u s before the sensor messages\n", sns_start_delay);
 		sleep_ms(sns_start_delay * 1000);
+	}
+	/*
+	 * Ensure SNS_SERVICE (400) has appeared and received QRTR_NEW_LOOKUP after the
+	 * startup delay (handles late sensor PD registration or watchdog restart).
+	 */
+	for (unsigned w = 0; w < 100 && !sns_ensure_lookup(&lookup_port); w++) {
+		sleep_ms(50);
 	}
 	/*
 	 * TLV 0x10 is 1 in every request the phone's HAL sends (strace of
@@ -5200,10 +5220,12 @@ sns_start(void)
 		sns_config();
 	} else {
 		/* the sensor process may still be initialising at three seconds: ask again for a while */
-		for (unsigned attempt = 0; attempt < 8 && !(sns_have_registry && sns_have_suid && sns_have_gyro &&
+		for (unsigned attempt = 0; attempt < ((sns_have_suid && sns_have_gyro && sns_have_mag) ? 8u : 12u) &&
+		    !(sns_have_registry && sns_have_suid && sns_have_gyro &&
 		    sns_have_mag && sns_have_als && sns_have_press &&
 		    ((sns_have_rear_als && sns_have_pedo && sns_have_orient && sns_have_prox) || attempt >= 3) &&
 		    (sns_ask_name[0] == 0 || sns_have_ask_name)); attempt++) {
+			(void)sns_ensure_lookup(&lookup_port);
 			if (!sns_have_registry) {
 				sns_ask("registry");
 			}
@@ -6059,6 +6081,9 @@ fastrpc_send_async(uint32_t client_id, uint32_t handle, uint32_t sc, uint32_t co
 	return glink_send(&glink.channel[CHANNEL_FASTRPC], &msg, (uint32_t)sizeof(msg)) == 0;
 }
 
+static volatile bool link_wanted, link_runs;
+static volatile bool fastrpc_listener_wanted;
+
 static bool
 fastrpc_call_as(uint32_t client_id, uint32_t tid, uint32_t handle, uint32_t sc, uint32_t context, uint64_t physical,
     uint32_t size, uint32_t wait_ms, const char *what)
@@ -6091,6 +6116,9 @@ fastrpc_call_as(uint32_t client_id, uint32_t tid, uint32_t handle, uint32_t sc, 
 
 	for (unsigned i = 0; i < polls; i++) {
 		if (fastrpc_responses[slot].seen && fastrpc_responses[slot].ctx == context) {
+			break;
+		}
+		if (!link_runs && !fastrpc_listener_wanted) {
 			break;
 		}
 		if (fast_poll) {
@@ -7603,7 +7631,6 @@ fastrpc_serve(uint32_t handle, uint32_t sc, const uint8_t *blob, uint32_t length
 }
 
 /* The reverse tunnel kept open: each nested call the DSP makes is served from fw/sensors. */
-static volatile bool fastrpc_listener_wanted;
 static uint32_t fastrpc_reply_log;       /* the first calls' reply shapes, for the protocol work */
 
 /* What the DSP last said before it died (item 424): the string names the failing process. */
@@ -10744,8 +10771,6 @@ battmgr_stop(void)
 
 /* ---- the link's thread ----------------------------------------------------------------------------- */
 
-static volatile bool link_wanted, link_runs;
-
 static uint32_t diag_packets;
 /* Counted for the teardown summary: the boot log keeps its first 256 KB
  * and its last 1 MB, and the DIAG lines fall between them in a long run. */
@@ -11507,13 +11532,54 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
 		sleep_ms(200);
 	}
-	run_steps();
+	for (unsigned attempt = 0; attempt < 2; attempt++) {
+		run_steps();
+		if (attempt == 0 && step == STEPS && dsp_started) {
+			uint32_t sflags = 0;
+
+			lck_mtx_lock(&sensor_state_lock);
+			sflags = sensor_state.flags;
+			lck_mtx_unlock(&sensor_state_lock);
+			if (sflags == 0 && fastrpc_file_notes_total < 50) {
+				tell("slpi: fastrpc missed registry window (+%llu ms, calls=%u files=%u/%u); restarting SLPI once\n",
+				    (unsigned long long)(fastrpc_registered_us / 1000), fastrpc_apps_std_calls,
+				    fastrpc_file_notes_total - fastrpc_file_fails, fastrpc_file_notes_total);
+				lck_mtx_lock(&dsp_lock);
+				dsp_shutdown("fastrpc missed registry window");
+				lck_mtx_unlock(&dsp_lock);
+				fastrpc_registered_us = 0;
+				fastrpc_apps_std_calls = 0;
+				fastrpc_file_notes_total = 0;
+				fastrpc_file_fails = 0;
+				fastrpc_file_notes_at = 0;
+				fastrpc_listener_count = 0;
+				qrtr_hellos = 0;
+				qrtr_peer = 0;
+				memset(qrtr_servers, 0, sizeof(qrtr_servers));
+				sns_ok_count = 0;
+				sns_client_bad = 0;
+				sns_have_registry = sns_have_suid = sns_have_gyro = sns_have_mag = false;
+				sns_have_als = sns_have_press = sns_have_rear_als = sns_have_pedo = false;
+				sns_have_orient = sns_have_prox = false;
+				sleep_ms(300);
+				continue;
+			}
+		}
+		break;
+	}
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
 	}
 	if (step == STEPS && dsp_started) {
+		uint32_t sflags = 0, sn_node = 0, sn_port = 0;
+		bool has_sns = sns_server(&sn_node, &sn_port);
+
+		lck_mtx_lock(&sensor_state_lock);
+		sflags = sensor_state.flags;
+		lck_mtx_unlock(&sensor_state_lock);
 		tell("slpi: THE SENSOR DSP IS UP AND LINKED, %llu ms after the kernel began on it (the "
-		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
+		    "root's waited for included): node %u, %u services, sns=%u(%u:%u) flags=%#x; it stays on\n",
+		    (now_us() - began) / 1000, qrtr_peer, services, has_sns ? 1u : 0u, sn_node, sn_port, sflags);
 	} else {
 		tell("slpi: THE SENSOR DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);

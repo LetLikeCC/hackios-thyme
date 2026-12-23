@@ -326,6 +326,7 @@ public:
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+	void copyStagedToPanel(void);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
@@ -475,7 +476,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	thread_t thread;
 	fComposeMemory = NULL;
 	fComposeBase = NULL;
-	fCopyNs = 4000000;
+	fCopyNs = 1200000;
 	fNextTicket = fCompletedTicket = 0;
 
 	if (!IOService::start(provider)) {
@@ -702,12 +703,22 @@ struct RowJob {
 	const uint8_t * pixels;
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
-	bool            filter, unscaled;
+	bool            filter, unscaled, copyPanel;
 };
 
 void
 IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
 {
+	if (job->copyPanel) {
+		int32_t first = y0 < 0 ? 0 : y0;
+		int32_t last = (uint32_t) y1 > fPanelHeight ? (int32_t) fPanelHeight : y1;
+		if (last > first) {
+			size_t offset = (size_t) first * fRowBytes;
+			size_t bytes = (size_t) (last - first) * fRowBytes;
+			memcpy(fBase + offset, fComposeBase + offset, bytes);
+		}
+		return;
+	}
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
@@ -775,8 +786,11 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
 			}
 		} else {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+			const uint32_t * __restrict column = fColumn + cx0;
+			uint32_t * __restrict out = to + cx0;
+
+			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
+				out[i] = from[column[i]];
 			}
 		}
 	}
@@ -906,6 +920,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.cx1 = cx1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+	job.copyPanel = false;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, py0, py1, fBlendRow);
 		return;
@@ -918,6 +933,32 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
 	drawRows(&job, py0, py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads), fBlendRow);
+	IOLockLock(fHelperLock);
+	while (fHelpersBusy != 0) {
+		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
+	}
+	IOLockUnlock(fHelperLock);
+}
+
+void
+IOMobileFramebuffer::copyStagedToPanel(void)
+{
+	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
+		memcpy(fBase, fComposeBase, (size_t) fRowBytes * fPanelHeight);
+		return;
+	}
+	RowJob job;
+	bzero(&job, sizeof(job));
+	job.py0 = 0;
+	job.py1 = (int32_t) fPanelHeight;
+	job.copyPanel = true;
+	IOLockLock(fHelperLock);
+	fHelperJob = &job;
+	fHelpersBusy = fThreads - 1;
+	fHelperGeneration++;
+	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
+	IOLockUnlock(fHelperLock);
+	drawRows(&job, 0, (int32_t) ((int64_t) fPanelHeight / fThreads), NULL);
 	IOLockLock(fHelperLock);
 	while (fHelpersBusy != 0) {
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
@@ -1213,16 +1254,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (scan != NULL && hakios_display_wait_copy(fCopyNs, scan->frame_ns * 3 / 2)) {
 			uint64_t copy_start = mach_absolute_time(), copy_ns;
 			shown = copy_start;
-			memcpy(fBase, fComposeBase, (size_t)fRowBytes * fPanelHeight);
+			copyStagedToPanel();
 			__asm__ volatile("dsb oshst" ::: "memory");
 			absolutetime_to_nanoseconds(mach_absolute_time() - copy_start, &copy_ns);
-			fCopyNs = copy_ns > fCopyNs ? copy_ns : (fCopyNs * 31 + copy_ns) / 32;
+			fCopyNs = (fCopyNs * 7 + copy_ns) / 8;
+			if (scan->frame_ns < 13000000ULL && fCopyNs > 1800000ULL) {
+				fCopyNs = 1800000ULL;
+			}
 			if (fSwapsShown < 5)
-				hakios_tl("display: staged frame %u copied in %llu us\n", fSwapsShown, copy_ns / 1000);
+				hakios_tl("display: staged frame %u copied in %llu us (threads=%u)\n", fSwapsShown, copy_ns / 1000, fThreads);
 		} else {
 			/* Keep the previous complete picture if this frame misses its window. */
 			fStatScanMissed++;
-			fCopyNs = fCopyNs > 4000000 ? fCopyNs * 7 / 8 : fCopyNs;
+			fCopyNs = fCopyNs > 1500000 ? fCopyNs * 7 / 8 : fCopyNs;
 			if (fSwapsShown < 5) hakios_tl("display: staged frame %u missed its idle window\n", fSwapsShown);
 		}
 	}
@@ -1267,8 +1311,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatSwapsLate = 0;
 		if (fStatScanWaits != 0) {
 			IOLog("MiniIOMobileFramebuffer: the scan (fb_scan): %u frames started where it let them land whole, %u did not "
-			    "get there in time; %llu us to put a frame into the panel's memory\n", fStatScanWaits - fStatScanMissed,
-			    fStatScanMissed, fDrawNs / NSEC_PER_USEC);
+			    "get there in time; %llu us to put a frame into the panel's memory (copy %llu us, threads %u)\n",
+			    fStatScanWaits - fStatScanMissed, fStatScanMissed, fDrawNs / NSEC_PER_USEC,
+			    fCopyNs / NSEC_PER_USEC, fThreads);
 			fStatScanWaits = fStatScanMissed = 0;
 		}
 		for (different = 0; different < 8 && fStatSurfaces[different] != 0; different++) {
