@@ -360,12 +360,15 @@ umi_qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t versio
 }
 
 static int
-umi_qrtr_poll_locked(struct hakios_qrtr_port *port, uint32_t timeout_ms)
+umi_qrtr_poll_locked(struct hakios_qrtr_port *port, uint32_t timeout_ms, unsigned *out_received)
 {
 	unsigned received = 0;
 	if (port != &umi_qrtr.port || !port->active || umi_qrtr.mhi == NULL)
 		return EINVAL;
 	int error = umi_mhi_poll_ipcr(umi_qrtr.mhi, timeout_ms, &received);
+	if (out_received != NULL) {
+		*out_received = received;
+	}
 	return error ? error : umi_qrtr_flush_resume();
 }
 
@@ -373,7 +376,16 @@ static int
 umi_qrtr_poll(struct hakios_qrtr_port *port, uint32_t timeout_ms)
 {
 	lck_mtx_lock(&umi_mhi_lock);
-	int error = umi_qrtr_poll_locked(port, timeout_ms);
+	int error = umi_qrtr_poll_locked(port, timeout_ms, NULL);
+	lck_mtx_unlock(&umi_mhi_lock);
+	return error;
+}
+
+static int
+umi_qrtr_poll_count(struct hakios_qrtr_port *port, uint32_t timeout_ms, unsigned *out_received)
+{
+	lck_mtx_lock(&umi_mhi_lock);
+	int error = umi_qrtr_poll_locked(port, timeout_ms, out_received);
 	lck_mtx_unlock(&umi_mhi_lock);
 	return error;
 }
@@ -381,13 +393,23 @@ umi_qrtr_poll(struct hakios_qrtr_port *port, uint32_t timeout_ms)
 static void
 umi_wifi_poll_thread(__unused void *argument)
 {
+	unsigned quiet_polls = 0;
 	while (os_atomic_load(&umi_poll_wanted, acquire)) {
-		int error = umi_qrtr_poll(&umi_qrtr.port, 1);
+		unsigned received = 0;
+		int error = umi_qrtr_poll_count(&umi_qrtr.port, 1, &received);
 		if (error && error != EINVAL && error != EBUSY) {
 			hakios_tl("UMI Wi-Fi: background MHI polling failed: %d\n", error);
 			break;
 		}
-		struct timespec pause = { .tv_sec = 0, .tv_nsec = NSEC_PER_MSEC };
+		if (received != 0) {
+			quiet_polls = 0;
+		} else if (quiet_polls < 1000) {
+			quiet_polls++;
+		}
+		struct timespec pause = {
+			.tv_sec = 0,
+			.tv_nsec = (quiet_polls < 50 ? 1 : 25) * NSEC_PER_MSEC,
+		};
 		msleep(&umi_poll_wanted, NULL, PZERO, "umi-ipcr", &pause);
 	}
 	os_atomic_store(&umi_poll_finished, true, release);

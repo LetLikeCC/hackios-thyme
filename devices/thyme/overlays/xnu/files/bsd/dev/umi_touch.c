@@ -17,6 +17,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 extern int umi_rpmh_vreg_enable(const char *, unsigned);
 extern int umi_touch_boost_enable(void);
+extern void hakios_cpufreq_touch_boost(void);
 void umi_touch_init(void);
 #define TOUCH_GPIO_CFG(n) ((uint32_t)(n) * 0x1000u)
 #define TOUCH_GPIO_IO(n) (TOUCH_GPIO_CFG(n) + 4u)
@@ -30,7 +31,13 @@ void umi_touch_init(void);
 #define TOUCH_GPIO_POWER 69u
 #define TOUCH_MAX_X 1079u
 #define TOUCH_MAX_Y 2339u
-static struct { vm_offset_t gpio; bool started, dead; uint32_t active; int x[TOUCH_MAX], y[TOUCH_MAX]; } st;
+static struct {
+	vm_offset_t gpio;
+	bool started, dead;
+	uint32_t active;
+	int x[TOUCH_MAX], y[TOUCH_MAX];
+	int sx[TOUCH_MAX], sy[TOUCH_MAX];
+} st;
 static int touch_sleep_chan;
 static uint32_t
 touch_rd(vm_offset_t base, uint32_t off)
@@ -82,16 +89,51 @@ touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, 
 static void
 touch_report(uint32_t mask, const int *x, const int *y)
 {
+	if (mask != 0) {
+		hakios_cpufreq_touch_boost();
+	}
 	for (unsigned id = 0; id < TOUCH_MAX; ++id) {
 		uint32_t bit = 1u << id;
 		if (mask & bit) {
-			if (!(st.active & bit) || x[id] != st.x[id] || y[id] != st.y[id]) {
-				hakios_touch_post((st.active & bit) ? HAKIOS_TOUCH_MOVE : HAKIOS_TOUCH_DOWN, id, (uint32_t)x[id] * 65535u / TOUCH_MAX_X, (uint32_t)y[id] * 65535u / TOUCH_MAX_Y);
+			int rx = x[id], ry = y[id];
+			if (!(st.active & bit)) {
+				st.sx[id] = rx << 2;
+				st.sy[id] = ry << 2;
+				hakios_touch_post(HAKIOS_TOUCH_DOWN, id,
+				    (uint32_t)rx * 65535u / TOUCH_MAX_X,
+				    (uint32_t)ry * 65535u / TOUCH_MAX_Y);
+				st.x[id] = rx;
+				st.y[id] = ry;
+			} else {
+				int dx = rx - (st.sx[id] >> 2);
+				int dy = ry - (st.sy[id] >> 2);
+				int adx = dx < 0 ? -dx : dx;
+				int ady = dy < 0 ? -dy : dy;
+				if (adx + ady < 8) {
+					st.sx[id] = (st.sx[id] * 3 + (rx << 2) + 2) >> 2;
+					st.sy[id] = (st.sy[id] * 3 + (ry << 2) + 2) >> 2;
+				} else {
+					st.sx[id] = rx << 2;
+					st.sy[id] = ry << 2;
+				}
+				int ox = st.sx[id] >> 2;
+				int oy = st.sy[id] >> 2;
+				if (ox < 0) ox = 0;
+				else if ((unsigned)ox > TOUCH_MAX_X) ox = (int)TOUCH_MAX_X;
+				if (oy < 0) oy = 0;
+				else if ((unsigned)oy > TOUCH_MAX_Y) oy = (int)TOUCH_MAX_Y;
+				if (ox != st.x[id] || oy != st.y[id]) {
+					hakios_touch_post(HAKIOS_TOUCH_MOVE, id,
+					    (uint32_t)ox * 65535u / TOUCH_MAX_X,
+					    (uint32_t)oy * 65535u / TOUCH_MAX_Y);
+					st.x[id] = ox;
+					st.y[id] = oy;
+				}
 			}
-			st.x[id] = x[id];
-			st.y[id] = y[id];
 		} else if (st.active & bit) {
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, (uint32_t)st.x[id] * 65535u / TOUCH_MAX_X, (uint32_t)st.y[id] * 65535u / TOUCH_MAX_Y);
+			hakios_touch_post(HAKIOS_TOUCH_UP, id,
+			    (uint32_t)st.x[id] * 65535u / TOUCH_MAX_X,
+			    (uint32_t)st.y[id] * 65535u / TOUCH_MAX_Y);
 		}
 	}
 	st.active = mask;
@@ -437,7 +479,8 @@ umi_touch_run(void)
 			    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_GPIO_IRQ)) & 1u, st.active);
 
 		}
-		touch_wait(8);
+		/* 250 Hz active touch tracking while a finger is down; 50 Hz low-power idle poll. */
+		touch_wait(st.active ? 4 : 20);
 	}
 }
 

@@ -52,6 +52,10 @@ extern "C" int hakios_display_wait_lines(uint32_t first, uint32_t last, uint64_t
 extern "C" uint64_t hakios_display_next_frame_ns(void);
 extern "C" int hakios_display_command_mode(void);
 extern "C" int hakios_display_wait_copy(uint64_t copy_ns, uint64_t limit_ns);
+extern "C" void hakios_display_panel_size(uint32_t * width, uint32_t * height);
+extern "C" int hakios_display_flip_enabled(void);
+extern "C" uint8_t * hakios_display_flip_back_buffer(unsigned * out_bank, uint8_t ** out_front_va);
+extern "C" int hakios_display_flip_commit(unsigned bank, uint64_t * out_wait_ns);
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
 enum {
@@ -248,6 +252,9 @@ public:
 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
 	IOBufferMemoryDescriptor * fComposeMemory;
 	uint8_t *       fComposeBase;           /* command-mode composition, away from display DMA */
+	uint8_t *       fDrawBase;              /* active back bank when DPU hardware flipping is on */
+	uint8_t *       fPresentedBase;         /* most recently presented hardware flip bank */
+	bool            fHwFlip;                /* DPU 6.0 triple-buffered zero-copy page-flipping */
 	uint64_t        fCopyNs;
 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
@@ -327,6 +334,7 @@ public:
 	void reportFrameTimes(void);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void copyStagedToPanel(void);
+	void copyBufferParallel(const uint8_t * srcBase);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
@@ -378,7 +386,8 @@ hdbFramebuffer SYSCTL_HANDLER_ARGS
 	IOLockLock(fb->fLock);
 	const bool ready = fb->fGraphics && fb->fSwapsShown != 0;
 	if (ready) {
-		const uint8_t * src = fb->fComposeBase != NULL ? fb->fComposeBase : fb->fBase;
+		const uint8_t * src = fb->fPresentedBase != NULL ? fb->fPresentedBase :
+		    (fb->fComposeBase != NULL ? fb->fComposeBase : fb->fBase);
 		if (fb->fRowBytes == stride) {
 			memcpy(snapshot, src, pixels);
 		} else {
@@ -476,6 +485,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	thread_t thread;
 	fComposeMemory = NULL;
 	fComposeBase = NULL;
+	fDrawBase = NULL;
+	fPresentedBase = NULL;
+	fHwFlip = false;
 	fCopyNs = 1200000;
 	fNextTicket = fCompletedTicket = 0;
 
@@ -487,6 +499,10 @@ IOMobileFramebuffer::start(IOService * provider)
 		    vinfo.v_depth);
 		return false;
 	}
+	const bool scanStarted = hakios_display_scan_start() != 0;
+	uint32_t dpuW = 0, dpuH = 0;
+	hakios_display_panel_size(&dpuW, &dpuH);
+
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
 	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
@@ -506,8 +522,8 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_deallocate(thread);
 	}
 	fBase = (uint8_t *) vinfo.v_baseaddr;
-	fPanelWidth = vinfo.v_width;
-	fPanelHeight = vinfo.v_height;
+	fPanelWidth = (dpuW != 0 && dpuW <= vinfo.v_width) ? dpuW : vinfo.v_width;
+	fPanelHeight = (dpuH != 0 && dpuH <= vinfo.v_height) ? dpuH : vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
@@ -564,7 +580,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
 	/* the panel's scan, if it can be read: its rate is then the one published, unless fb_hz= is given */
-	if (hakios_display_scan_start()) {
+	if (scanStarted) {
 		uint32_t hz;
 		const struct hakios_display_scan * scan = hakios_display_scan();
 
@@ -572,7 +588,13 @@ IOMobileFramebuffer::start(IOService * provider)
 			gScanHz = (scan->millihz + 500) / 1000;
 		}
 		IOLog("MiniIOMobileFramebuffer: frames follow the panel's scan, at %u a second\n", refreshHz());
-		if (hakios_display_command_mode()) {
+		if (hakios_display_command_mode() && hakios_display_flip_enabled()) {
+			fHwFlip = true;
+			fPresentedBase = fBase;
+			fCopyNs = 10000;
+			IOLog("MiniIOMobileFramebuffer: DPU 6.0 triple-buffered zero-copy page-flipping active (%ux%u)\n",
+			    fPanelWidth, fPanelHeight);
+		} else if (hakios_display_command_mode()) {
 			uint64_t bytes = (uint64_t)fRowBytes * fPanelHeight;
 			if (bytes <= 64 * 1024 * 1024)
 				fComposeMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
@@ -712,10 +734,12 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	if (job->copyPanel) {
 		int32_t first = y0 < 0 ? 0 : y0;
 		int32_t last = (uint32_t) y1 > fPanelHeight ? (int32_t) fPanelHeight : y1;
-		if (last > first) {
+		uint8_t * dstBase = fDrawBase != NULL ? fDrawBase : fBase;
+		const uint8_t * srcBase = job->pixels != NULL ? job->pixels : fComposeBase;
+		if (last > first && srcBase != NULL && dstBase != srcBase) {
 			size_t offset = (size_t) first * fRowBytes;
 			size_t bytes = (size_t) (last - first) * fRowBytes;
-			memcpy(fBase + offset, fComposeBase + offset, bytes);
+			memcpy(dstBase + offset, srcBase + offset, bytes);
 		}
 		return;
 	}
@@ -724,6 +748,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
+	uint8_t * targetBase = fDrawBase != NULL ? fDrawBase : (fComposeBase != NULL ? fComposeBase : fBase);
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -732,7 +757,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
 			continue;
 		}
-		to = (uint32_t *) ((fComposeBase != NULL ? fComposeBase : fBase) + (size_t) y * fRowBytes);
+		to = (uint32_t *) (targetBase + (size_t) y * fRowBytes);
 		if (job->unscaled) {
 			/* not scaled at all */
 			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
@@ -825,6 +850,9 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		y1 = job->py0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 		blend = fb->fHelperBlend[index];
 		fb->drawRows(job, y0, y1, blend);
+		if (fb->fHwFlip) {
+			__asm__ volatile("dsb sy" ::: "memory");
+		}
 		IOLockLock(fb->fHelperLock);
 		fb->fHelpersBusy--;
 		if (fb->fHelpersBusy == 0) {
@@ -941,14 +969,19 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 }
 
 void
-IOMobileFramebuffer::copyStagedToPanel(void)
+IOMobileFramebuffer::copyBufferParallel(const uint8_t * srcBase)
 {
+	uint8_t * dstBase = fDrawBase != NULL ? fDrawBase : fBase;
+	if (srcBase == NULL || dstBase == srcBase) {
+		return;
+	}
 	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
-		memcpy(fBase, fComposeBase, (size_t) fRowBytes * fPanelHeight);
+		memcpy(dstBase, srcBase, (size_t) fRowBytes * fPanelHeight);
 		return;
 	}
 	RowJob job;
 	bzero(&job, sizeof(job));
+	job.pixels = srcBase;
 	job.py0 = 0;
 	job.py1 = (int32_t) fPanelHeight;
 	job.copyPanel = true;
@@ -964,6 +997,12 @@ IOMobileFramebuffer::copyStagedToPanel(void)
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
 	}
 	IOLockUnlock(fHelperLock);
+}
+
+void
+IOMobileFramebuffer::copyStagedToPanel(void)
+{
+	copyBufferParallel(fComposeBase);
 }
 
 /*
@@ -1046,7 +1085,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	 * is still scaling it into the command-mode staging buffer. Once staged,
 	 * the panel wait no longer needs the source and can overlap the next render.
 	 */
-	while (fComposeBase != NULL && fCompletedTicket < ticket) {
+	while ((fComposeBase != NULL || fHwFlip) && fCompletedTicket < ticket) {
 		if (IOLockSleepDeadline(fSwapLock, &fCompletedTicket, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
 		    fCompletedTicket < ticket) {
 			hakios_tl("display: staged swap completion timed out\n");
@@ -1171,9 +1210,36 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	shown = began;
-	/* Staged sources stay owned until the CPU has consumed every layer. */
-	if (fComposeBase == NULL) completeSwap();
+	/* Staged / flipped sources stay owned until the CPU has consumed every layer. */
+	if (!fHwFlip && fComposeBase == NULL) completeSwap();
 	IOLockLock(fLock);
+	unsigned flipBank = 0;
+	if (fHwFlip) {
+		uint8_t * frontVA = NULL;
+		fDrawBase = hakios_display_flip_back_buffer(&flipBank, &frontVA);
+		if (fDrawBase == NULL) {
+			/* Hardware flip dropped unexpectedly; revert cleanly to direct panel base */
+			fHwFlip = false;
+		} else {
+			/* Seed from previous front bank only if layer 0 does not overwrite the whole panel */
+			MiniIOSurface * s0 = surfaces[0];
+			bool fullCover = false;
+			if (swapWord(swap, SWAP_SURFACE(0)) != 0 && s0 != NULL &&
+			    s0->info.bytesPerElement == 4 && s0->info.planeCount == 0) {
+				int32_t dst0[4];
+				memcpy(dst0, swap + SWAP_DEST(0), sizeof(dst0));
+				fullCover = (dst0[2] <= 0 && dst0[3] <= 0) ||
+				    (dst0[0] <= 0 && dst0[1] <= 0 &&
+				     (uint32_t)(dst0[0] + dst0[2]) >= fWidth &&
+				     (uint32_t)(dst0[1] + dst0[3]) >= fHeight);
+			} else if ((set & 1) && fGraphics) {
+				fullCover = true; /* layer 0 explicitly cleared to black below */
+			}
+			if (!fullCover && frontVA != NULL) {
+				copyBufferParallel(frontVA);
+			}
+		}
+	}
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
 		nanos /= NSEC_PER_MSEC;
@@ -1207,8 +1273,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (sid == 0) {
 			/* the bottom layer taken away: nothing is shown, the screen is black */
 			if (layer == 0 && (set & 1) && fGraphics) {
+				uint8_t * clearBase = fDrawBase != NULL ? fDrawBase :
+				    (fComposeBase != NULL ? fComposeBase : fBase);
 				for (uint32_t y = 0; y < fPanelHeight; y++) {
-					bzero((fComposeBase != NULL ? fComposeBase : fBase) + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+					bzero(clearBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 				}
 			}
 			continue;
@@ -1239,7 +1307,27 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 		}
 	}
-	if (fComposeBase != NULL) {
+	if (fHwFlip && fDrawBase != NULL) {
+		if (fRecBase == NULL) {
+			completeSwap();
+			stagedReleased = true;
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		fStatScanWaits++;
+		uint64_t flip_wait_ns = 0;
+		shown = mach_absolute_time();
+		if (hakios_display_flip_commit(flipBank, &flip_wait_ns)) {
+			fPresentedBase = fDrawBase;
+			fCopyNs = (fCopyNs * 7 + flip_wait_ns) / 8;
+			if (fSwapsShown < 5) {
+				hakios_tl("display: DPU6 frame %u flipped to bank %u (wait %llu us)\n",
+				    fSwapsShown, flipBank, flip_wait_ns / 1000);
+			}
+		} else {
+			fStatScanMissed++;
+		}
+		fDrawBase = NULL;
+	} else if (fComposeBase != NULL) {
 		/* Only this presenter writes fComposeBase. All source pixels have now
 		 * been consumed, so CoreAnimation may render its next frame while we
 		 * wait for TE and copy this private buffer to the panel. Recordings
@@ -1345,7 +1433,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatSince = 0;
 	}
 	IOLockUnlock(fLock);
-	if (fComposeBase != NULL && !stagedReleased) completeSwap();
+	if ((fComposeBase != NULL || fHwFlip) && !stagedReleased) completeSwap();
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */

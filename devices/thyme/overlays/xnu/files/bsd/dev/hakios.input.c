@@ -26,6 +26,7 @@
 static uint32_t touch_lat = 2;          /* 2: not yet looked up */
 
 extern void loader_log_line(const char *line);
+extern void hakios_cpufreq_touch_boost(void);
 
 /*
  * A "tl:" line, for the kernel's drivers: into the loader's log as it is written -- the kernel's own
@@ -131,6 +132,9 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 		count_fingers(type, finger);
 	}
 	lck_mtx_unlock(&touch_lock);
+	if (type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_MOVE || type == HAKIOS_BUTTON_DOWN) {
+		hakios_cpufreq_touch_boost();
+	}
 	wakeup(&touch_queue);
 }
 

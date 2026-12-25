@@ -19,11 +19,18 @@
 #include <os/atomic_private.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
+#include <console/video_console.h>
+#include <machine/machine_routines.h>
 #include <sys/hakios.board.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <vm/vm_kern.h>
 
+extern struct vc_info vinfo;
+extern uint64_t kvtophys(vm_offset_t);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+extern lck_mtx_t hakios_smmu_lock;
 extern void loader_log_putc(char c);
 
 #define GCC_PHYS                   hakios_board_addr("gcc", 0x00100000UL)
@@ -128,7 +135,9 @@ tell(const char *format, ...)
 	for (const char *c = line; *c != 0; c++) {
 		loader_log_putc(*c);
 	}
-	printf("%s", line);
+	if (ml_get_interrupts_enabled()) {
+		printf("%s", line);
+	}
 }
 
 static inline uint32_t
@@ -931,6 +940,588 @@ thyme_command_te_calibrate(const char *tag, bool publish)
 	return false;
 }
 
+/*
+ * Strict read-only SM8250 DPU 6.0 topology probe (zero writes).
+ * Every sub-block offset below is verified against thyme's device-tree.dtb
+ * (qcom,mdss_mdp@ae00000, reg = <0x0ae00000 0x84208>):
+ *   MDP_TOP: +0x1000 (size 0x494)
+ *   CTL_0..5: +0x2000 + i*0x200 (size 0x1dc)
+ *   VIG0..3: +0x5000, +0x7000, +0x9000, +0xb000 (size 0x1f8; qseedv3lite at +0xa00)
+ *   DMA0..3: +0x25000, +0x27000, +0x29000, +0x2b000 (size 0x1f8)
+ *   LM_0..1: +0x45000, +0x46000 (size 0x320)
+ *   PP_0..1: +0x71000, +0x71800 (size 0xd4)
+ *   DSC_0..1: +0x81000, +0x81400 (size 0x140)
+ */
+static void
+thyme_dpu_readonly_probe(void)
+{
+	static const struct { const char *name; uint32_t off; bool vig; } pipes[] = {
+		{ "VIG0", 0x05000, true  }, { "VIG1", 0x07000, true  },
+		{ "VIG2", 0x09000, true  }, { "VIG3", 0x0b000, true  },
+		{ "DMA0", 0x25000, false }, { "DMA1", 0x27000, false },
+		{ "DMA2", 0x29000, false }, { "DMA3", 0x2b000, false },
+	};
+	vm_offset_t mdp, smmu;
+	uint64_t vphys;
+
+	if (!display_regs_alive()) {
+		return;
+	}
+	vphys = vinfo.v_baseaddr ? kvtophys(vinfo.v_baseaddr) : 0;
+	tell("display: DPU6 vinfo va=%#lx phys=%#llx %ux%u rowbytes=%u depth=%u\n",
+	    (unsigned long)vinfo.v_baseaddr, (unsigned long long)vphys,
+	    (unsigned)vinfo.v_width, (unsigned)vinfo.v_height,
+	    (unsigned)vinfo.v_rowbytes, (unsigned)vinfo.v_depth);
+
+	mdp = ml_io_map(0x0ae00000UL, 0x84000UL);
+	if (mdp == 0) {
+		tell("display: DPU6 map failed\n");
+		return;
+	}
+	tell("display: DPU6 TOP mdss_ver=%#x mdp_ver=%#x clk_ctrl=%#x/%#x/%#x clk_st=%#x/%#x/%#x split=%#x\n",
+	    rd(mdp, 0x0000), rd(mdp, 0x1000),
+	    rd(mdp, 0x12ac), rd(mdp, 0x12b4), rd(mdp, 0x12bc),
+	    rd(mdp, 0x12b0), rd(mdp, 0x12b8), rd(mdp, 0x12c0),
+	    rd(mdp, 0x12f4));
+
+	for (unsigned c = 0; c < 2; c++) {
+		uint32_t base = 0x2000u + c * 0x200u;
+		char buf[220];
+		int n = snprintf(buf, sizeof(buf), "display: DPU6 CTL%u:", c);
+		bool any = false;
+		for (uint32_t off = 0; off <= 0x160u; off += 4u) {
+			uint32_t v = rd(mdp, base + off);
+			if (v == 0) {
+				continue;
+			}
+			any = true;
+			if (n > (int)sizeof(buf) - 28) {
+				tell("%s\n", buf);
+				n = snprintf(buf, sizeof(buf), "display: DPU6 CTL%u+:", c);
+			}
+			n += snprintf(buf + n, sizeof(buf) - (size_t)n, " %#x=%#x", off, v);
+		}
+		if (any) {
+			tell("%s\n", buf);
+		}
+	}
+
+	for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
+		uint32_t b = pipes[i].off;
+		uint32_t src_sz = rd(mdp, b + 0x00), img_sz = rd(mdp, b + 0x04);
+		uint32_t src_xy = rd(mdp, b + 0x08), out_sz = rd(mdp, b + 0x0c);
+		uint32_t out_xy = rd(mdp, b + 0x10), addr0  = rd(mdp, b + 0x14);
+		uint32_t stride = rd(mdp, b + 0x24), fmt    = rd(mdp, b + 0x30);
+		uint32_t unpack = rd(mdp, b + 0x34), op     = rd(mdp, b + 0x38);
+		uint32_t cur0   = rd(mdp, b + 0x50);
+		uint32_t qseed  = pipes[i].vig ? rd(mdp, b + 0xa00) : 0;
+		if (src_sz || out_sz || addr0 || cur0) {
+			tell("display: DPU6 %s(@%#x) src=%#x img=%#x sxy=%#x out=%#x oxy=%#x addr0=%#x cur0=%#x stride=%u fmt=%#x unp=%#x op=%#x qs=%#x\n",
+			    pipes[i].name, b, src_sz, img_sz, src_xy, out_sz, out_xy,
+			    addr0, cur0, stride, fmt, unpack, op, qseed);
+		}
+	}
+
+	for (unsigned m = 0; m < 2; m++) {
+		uint32_t b = 0x45000u + m * 0x1000u;
+		uint32_t op = rd(mdp, b + 0x00), out_sz = rd(mdp, b + 0x04);
+		if (op || out_sz) {
+			tell("display: DPU6 LM%u op=%#x out=%#x\n", m, op, out_sz);
+		}
+	}
+	for (unsigned p = 0; p < 2; p++) {
+		uint32_t b = 0x71000u + p * 0x800u;
+		uint32_t te = rd(mdp, b + 0x00), ar = rd(mdp, b + 0x30), dsc = rd(mdp, b + 0xa0);
+		if (te || ar || dsc) {
+			tell("display: DPU6 PP%u te=%#x auto=%#x dsc=%#x\n", p, te, ar, dsc);
+		}
+	}
+	for (unsigned d = 0; d < 2; d++) {
+		uint32_t b = 0x81000u + d * 0x400u;
+		uint32_t cm = rd(mdp, b + 0x00), enc = rd(mdp, b + 0x04);
+		if (cm || enc) {
+			tell("display: DPU6 DSC%u common=%#x enc=%#x\n", d, cm, enc);
+		}
+	}
+
+	smmu = ml_io_map(0x15000000UL, 0x2000UL);
+	if (smmu != 0) {
+		uint32_t idr0 = rd(smmu, 0x20);
+		unsigned nsmr = idr0 == ~0u ? 0 : (idr0 & 0xffu);
+		for (unsigned i = 0; i < nsmr && i < 128; i++) {
+			uint32_t smr = rd(smmu, 0x800u + 4u * i);
+			if (!(smr & (1u << 31))) {
+				continue;
+			}
+			uint32_t sid = smr & 0x7fffu;
+			/* SM8250 MDSS SIDs are 0x820 / 0x800..0x8ff or 0x400..0x4ff */
+			if ((sid & 0xf00u) == 0x800u || (sid & 0xf00u) == 0x400u || sid < 0x100u) {
+				tell("display: DPU6 SMMU SMR%u=%#x S2CR%u=%#x\n",
+				    i, smr, i, rd(smmu, 0xc00u + 4u * i));
+			}
+		}
+	}
+}
+
+/*
+ * SM8250 DPU 6.0 Triple-Buffered Hardware Zero-Copy Page-Flipping on VIG0.
+ *
+ * Live Stage 1 hardware telemetry on thyme confirmed:
+ *   - UEFI configures single pipe VIG0 (@+0x5000) -> LM0 (@+0x45000) -> DSC0 -> PP0 -> INTF1
+ *   - Active scanout size in VIG0_SRC_SIZE / VIG0_OUT_SIZE / LM0_OUT_SIZE / INTF1 is
+ *     1080 x 2340 (0x09240438), whereas UEFI GOP reported 1080 x 2400 (cropping 60 rows!)
+ *   - CTL0 (@+0x2000) has CTL_TOP (+0x14) = 0x20000 (command mode) and CTL_FLUSH (+0x18),
+ *     where BIT(0) latches VIG0 shadow registers atomically on the next TE autorefresh pulse
+ *   - Display Reserved carveout at 0x9c000000 is 36 MB (cont_splash_region is 35 MB), easily
+ *     holding 3 x 10 MB (0x00a00000, 2 MB aligned) scanout banks:
+ *       Bank 0: 0x9c000000 (boot FB)
+ *       Bank 1: 0x9ca00000
+ *       Bank 2: 0x9d400000 (ends at 0x9de00000, < 0x9e300000)
+ */
+#define DPU_FLIP_BANKS          3u
+#define DPU_FLIP_BASE_PHYS      0x9c000000u
+#define DPU_FLIP_BANK_STRIDE    0x00a00000UL    /* 10 MB (2 MB block-aligned; > 1080*2400*4) */
+#define DPU_FLIP_MAP_BYTES      0x02400000UL    /* 36 MB Display Reserved */
+#define DPU_CTL0_FLUSH          0x02018u
+#define DPU_CTL0_FLUSH_VIG0     (1u << 0)
+#define DPU_VIG0_SRC0_ADDR      0x05014u
+#define DPU_SMMU_FSR_FAULT      0xc00001feu
+
+static vm_offset_t dpu_mdp_map;
+static uint32_t dpu_panel_w, dpu_panel_h;
+static uint32_t dpu_bank_phys[DPU_FLIP_BANKS];
+static uint8_t *dpu_bank_va[DPU_FLIP_BANKS];
+static unsigned dpu_active_bank, dpu_pending_bank;
+static uint32_t dpu_flips_total;
+static bool dpu_flip_ready;
+
+/* Optional SMMU context bank override if UEFI's CB4 only mapped 10 MB instead of 36 MB */
+static struct {
+	vm_offset_t smmu, gr1, cb, tables;
+	vm_size_t tables_size;
+	unsigned smr_slot, cb_index;
+	uint32_t old_s2cr, old_cbar, old_cba2r, old_cb[9];
+	bool active;
+} dpu_smmu_ext;
+static const unsigned dpu_cb_regs[9] = { 0x00, 0x10, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x38, 0x3c };
+
+SYSCTL_UINT(_kern_hakios, OID_AUTO, dpu_flip_count,
+    CTLFLAG_RD | CTLFLAG_ANYBODY, &dpu_flips_total, 0,
+    "Number of DPU 6.0 hardware VIG0 zero-copy page flips");
+
+static void
+dpu_clean_dcache(vm_offset_t va, vm_size_t size)
+{
+	for (vm_size_t off = 0; off < size; off += 64) {
+		__asm__ volatile("dc cvac, %0" :: "r"(va + off) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool
+dpu_smmu_install_36mb_identity(vm_offset_t smmu, unsigned smr_slot, uint32_t old_s2cr)
+{
+	uint32_t idr0 = rd(smmu, 0x20), idr1 = rd(smmu, 0x24);
+	if (idr0 == ~0u || idr1 == ~0u) {
+		return false;
+	}
+	unsigned nsmr = idr0 & 0xffu;
+	unsigned contexts = idr1 & 0xffu;
+	vm_size_t page = (idr1 & (1u << 31)) ? 0x10000UL : 0x1000UL;
+	unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+	vm_offset_t gr1 = ml_io_map(0x15000000UL + page, 0x1000UL);
+	if (gr1 == 0 || contexts == 0 || contexts > 128) {
+		return false;
+	}
+
+	bool used[128] = { false };
+	for (unsigned i = 0; i < nsmr && i < 128; i++) {
+		uint32_t smr = rd(smmu, 0x800u + 4u * i);
+		uint32_t s2cr = rd(smmu, 0xc00u + 4u * i);
+		if ((smr & (1u << 31)) && ((s2cr >> 16) & 3u) == 0 && (s2cr & 0xffu) < 128) {
+			used[s2cr & 0xffu] = true;
+		}
+	}
+
+	vm_offset_t cb_map = 0;
+	unsigned cb = contexts;
+	for (unsigned c = 0; c < contexts; c++) {
+		if (used[c]) {
+			continue;
+		}
+		vm_offset_t m = ml_io_map(0x15000000UL + (vm_offset_t)(pages + c) * page, 0x1000UL);
+		if (m == 0) {
+			continue;
+		}
+		if (!(rd(m, 0x00) & 1u) && !(rd(m, 0x58) & DPU_SMMU_FSR_FAULT)) {
+			cb_map = m;
+			cb = c;
+			break;
+		}
+	}
+	if (cb == contexts || cb_map == 0) {
+		return false;
+	}
+
+	/* 36 MB = eighteen 2 MB L3 tables (4 KB granule, identical to hakios.thyme_camera_dma.c) */
+	const unsigned chunks = (unsigned)(DPU_FLIP_MAP_BYTES >> 21); /* 18 */
+	vm_size_t tables_sz = round_page(8192UL + 4096UL * chunks);
+	vm_offset_t tables = 0;
+	if (kmem_alloc(kernel_map, &tables, tables_sz,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	uint64_t *l1 = (uint64_t *)tables;
+	uint64_t *l2 = (uint64_t *)(tables + 4096UL);
+	l1[(DPU_FLIP_BASE_PHYS >> 30) & 511u] = kvtophys((vm_offset_t)l2) | 3ULL;
+	for (unsigned c = 0; c < chunks; c++) {
+		uint64_t *l3 = (uint64_t *)(tables + 8192UL + 4096UL * c);
+		uint64_t chunk_pa = (uint64_t)DPU_FLIP_BASE_PHYS + ((uint64_t)c << 21);
+		l2[(chunk_pa >> 21) & 511u] = kvtophys((vm_offset_t)l3) | 3ULL;
+		for (unsigned p = 0; p < 512u; p++) {
+			uint64_t pa = chunk_pa + ((uint64_t)p << 12);
+			l3[p] = pa | 3ULL | (1ULL << 6) | (2ULL << 8) | (1ULL << 10) | (1ULL << 11);
+		}
+	}
+	dpu_clean_dcache(tables, tables_sz);
+
+	dpu_smmu_ext.smmu = smmu;
+	dpu_smmu_ext.gr1 = gr1;
+	dpu_smmu_ext.cb = cb_map;
+	dpu_smmu_ext.tables = tables;
+	dpu_smmu_ext.tables_size = tables_sz;
+	dpu_smmu_ext.smr_slot = smr_slot;
+	dpu_smmu_ext.cb_index = cb;
+	dpu_smmu_ext.old_s2cr = old_s2cr;
+	dpu_smmu_ext.old_cbar = rd(gr1, 4u * cb);
+	dpu_smmu_ext.old_cba2r = rd(gr1, 0x800u + 4u * cb);
+	for (unsigned i = 0; i < 9; i++) {
+		dpu_smmu_ext.old_cb[i] = rd(cb_map, dpu_cb_regs[i]);
+	}
+
+	wr(cb_map, 0x00, 0);
+	wr(gr1, 0x800u + 4u * cb, 1u);
+	wr(gr1, 4u * cb, (1u << 16) | (3u << 8) | (15u << 12));
+	wr(cb_map, 0x10, 1u | (1u << 4) | (7u << 15));
+	wr(cb_map, 0x30, 25u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));
+	uint64_t ttbr = kvtophys(tables) | ((uint64_t)cb << 48);
+	wr(cb_map, 0x20, (uint32_t)ttbr);
+	wr(cb_map, 0x24, (uint32_t)(ttbr >> 32));
+	wr(cb_map, 0x28, 0);
+	wr(cb_map, 0x2c, 0);
+	wr(cb_map, 0x38, 0xf404ff44u);
+	wr(cb_map, 0x3c, 0);
+	wr(cb_map, 0x70, 0);
+	wr(cb_map, 0x74, 0);
+	for (unsigned w = 0; w < 1000 && (rd(cb_map, 0x78) & 1u); w++) {
+		delay(1);
+	}
+	wr(cb_map, 0x00, 1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 8) | (1u << 12));
+	if (!(rd(cb_map, 0x00) & 1u)) {
+		return false;
+	}
+
+	/* Switch SMR4's S2CR atomically during DMA-idle; 0x9c000000 is mapped in both CBs. */
+	wait_dma_idle_brief();
+	wr(smmu, 0xc00u + 4u * smr_slot, (old_s2cr & ~0x300ffu) | cb);
+	dpu_smmu_ext.active = true;
+	tell("display: DPU6 SMMU extended SMR%u -> CB%u (36 MB 1:1 at 0x9c000000)\n", smr_slot, cb);
+	return true;
+}
+
+static void
+dpu_smmu_restore_locked(void)
+{
+	if (!dpu_smmu_ext.active) {
+		return;
+	}
+	wr(dpu_smmu_ext.smmu, 0xc00u + 4u * dpu_smmu_ext.smr_slot, dpu_smmu_ext.old_s2cr);
+	uint32_t fault = rd(dpu_smmu_ext.cb, 0x58) & DPU_SMMU_FSR_FAULT;
+	wr(dpu_smmu_ext.cb, 0x00, 0);
+	if (fault) {
+		wr(dpu_smmu_ext.cb, 0x58, fault);
+	}
+	for (unsigned i = 1; i < 9; i++) {
+		wr(dpu_smmu_ext.cb, dpu_cb_regs[i], dpu_smmu_ext.old_cb[i]);
+	}
+	wr(dpu_smmu_ext.gr1, 4u * dpu_smmu_ext.cb_index, dpu_smmu_ext.old_cbar);
+	wr(dpu_smmu_ext.gr1, 0x800u + 4u * dpu_smmu_ext.cb_index, dpu_smmu_ext.old_cba2r);
+	wr(dpu_smmu_ext.cb, 0x00, dpu_smmu_ext.old_cb[0]);
+	dpu_smmu_ext.active = false;
+}
+
+static bool
+dpu_flip_test_bank2(vm_offset_t check_cb)
+{
+	bool latched = false;
+
+	wr(dpu_mdp_map, DPU_VIG0_SRC0_ADDR, dpu_bank_phys[2]);
+	wr(dpu_mdp_map, DPU_CTL0_FLUSH, DPU_CTL0_FLUSH_VIG0);
+	for (unsigned i = 0; i < 350; i++) {
+		if ((rd(dpu_mdp_map, DPU_CTL0_FLUSH) & DPU_CTL0_FLUSH_VIG0) == 0) {
+			latched = true;
+			break;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	/* Let one full refresh scan all 2340 rows from Bank 2 (0x9d400000) */
+	delay_for_interval(14, NSEC_PER_MSEC);
+	uint32_t fsr = check_cb != 0 ? (rd(check_cb, 0x58) & DPU_SMMU_FSR_FAULT) : 0;
+	uint32_t far_lo = (check_cb != 0 && fsr != 0) ? rd(check_cb, 0x60) : 0;
+
+	/* Restore Bank 0 before returning */
+	wr(dpu_mdp_map, DPU_VIG0_SRC0_ADDR, dpu_bank_phys[0]);
+	wr(dpu_mdp_map, DPU_CTL0_FLUSH, DPU_CTL0_FLUSH_VIG0);
+	for (unsigned i = 0; i < 350; i++) {
+		if ((rd(dpu_mdp_map, DPU_CTL0_FLUSH) & DPU_CTL0_FLUSH_VIG0) == 0) {
+			break;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	if (fsr != 0 && check_cb != 0) {
+		wr(check_cb, 0x58, fsr);
+		tell("display: DPU6 flip test bank2 (%#x) faulted FSR=%#x FAR=%#x\n",
+		    dpu_bank_phys[2], fsr, far_lo);
+		return false;
+	}
+	return latched;
+}
+
+static void
+thyme_dpu_flip_init(void)
+{
+	uint32_t fb_flip = 1;
+	(void)PE_parse_boot_argn("fb_flip", &fb_flip, sizeof(fb_flip));
+
+	if (!display_regs_alive() || vinfo.v_baseaddr == 0) {
+		return;
+	}
+	dpu_mdp_map = ml_io_map(0x0ae00000UL, 0x84000UL);
+	if (dpu_mdp_map == 0) {
+		return;
+	}
+
+	/* Detect real active panel resolution from live VIG0_OUT_SIZE (1080 x 2340 on thyme) */
+	uint32_t vig0_src  = rd(dpu_mdp_map, 0x5000);
+	uint32_t vig0_out  = rd(dpu_mdp_map, 0x500c);
+	uint32_t vig0_addr = rd(dpu_mdp_map, DPU_VIG0_SRC0_ADDR);
+	uint32_t ctl0_lm0  = rd(dpu_mdp_map, 0x2000);
+	uint32_t ctl0_top  = rd(dpu_mdp_map, 0x2014);
+	uint32_t hw_w = vig0_out & 0xffffu;
+	uint32_t hw_h = (vig0_out >> 16) & 0xffffu;
+	if (hw_w == vinfo.v_width && hw_h >= 1800u && hw_h <= vinfo.v_height) {
+		dpu_panel_w = hw_w;
+		dpu_panel_h = hw_h;
+		if (hw_h != vinfo.v_height) {
+			tell("display: DPU6 active panel height %u (UEFI GOP reported %u; unclipping %u bottom rows)\n",
+			    hw_h, (unsigned)vinfo.v_height, (unsigned)(vinfo.v_height - hw_h));
+		}
+	}
+
+	if (fb_flip == 0) {
+		tell("display: DPU6 hardware page-flipping disabled by fb_flip=0\n");
+		return;
+	}
+	uint64_t vphys = kvtophys(vinfo.v_baseaddr);
+	uint32_t eff_h = dpu_panel_h != 0 ? dpu_panel_h : (uint32_t)vinfo.v_height;
+	size_t frame_bytes = (size_t)vinfo.v_rowbytes * eff_h;
+	if (vphys != DPU_FLIP_BASE_PHYS || vig0_addr != DPU_FLIP_BASE_PHYS ||
+	    vig0_src != vig0_out || (ctl0_lm0 & 7u) == 0 || !(ctl0_top & (1u << 17)) ||
+	    frame_bytes == 0 || frame_bytes > DPU_FLIP_BANK_STRIDE) {
+		tell("display: DPU6 flip skipped (vphys=%#llx addr=%#x src=%#x out=%#x lm0=%#x top=%#x bytes=%zu)\n",
+		    (unsigned long long)vphys, vig0_addr, vig0_src, vig0_out, ctl0_lm0, ctl0_top, frame_bytes);
+		return;
+	}
+
+	/* Locate MDSS SMMU stream (SID 0x820) to verify CB4 fault status during self-test */
+	vm_offset_t smmu = ml_io_map(0x15000000UL, 0x2000UL);
+	vm_offset_t uefi_cb = 0;
+	unsigned mdp_slot = ~0u;
+	uint32_t mdp_s2cr = 0;
+	if (smmu != 0) {
+		uint32_t idr0 = rd(smmu, 0x20), idr1 = rd(smmu, 0x24);
+		unsigned nsmr = idr0 == ~0u ? 0 : (idr0 & 0xffu);
+		vm_size_t page = (idr1 & (1u << 31)) ? 0x10000UL : 0x1000UL;
+		unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+		for (unsigned i = 0; i < nsmr && i < 128; i++) {
+			uint32_t smr = rd(smmu, 0x800u + 4u * i);
+			if (!(smr & (1u << 31))) continue;
+			uint32_t sid = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
+			if (((sid ^ 0x820u) & ~mask) == 0) {
+				mdp_slot = i;
+				mdp_s2cr = rd(smmu, 0xc00u + 4u * i);
+				if (((mdp_s2cr >> 16) & 3u) == 0) {
+					unsigned cb_idx = mdp_s2cr & 0xffu;
+					uefi_cb = ml_io_map(0x15000000UL + (vm_offset_t)(pages + cb_idx) * page, 0x1000UL);
+					if (uefi_cb != 0) {
+						tell("display: DPU6 UEFI CB%u SCTLR=%#x TTBR0=%#x:%08x FSR=%#x\n",
+						    cb_idx, rd(uefi_cb, 0x00), rd(uefi_cb, 0x24), rd(uefi_cb, 0x20), rd(uefi_cb, 0x58));
+					}
+				}
+				break;
+			}
+		}
+	}
+	if (uefi_cb != 0 && (rd(uefi_cb, 0x58) & DPU_SMMU_FSR_FAULT) != 0) {
+		tell("display: DPU6 UEFI CB already has fault %#x; keeping TE-copy fallback\n", rd(uefi_cb, 0x58));
+		return;
+	}
+
+	dpu_bank_phys[0] = DPU_FLIP_BASE_PHYS;
+	dpu_bank_va[0]   = (uint8_t *)vinfo.v_baseaddr;
+	for (unsigned b = 1; b < DPU_FLIP_BANKS; b++) {
+		dpu_bank_phys[b] = DPU_FLIP_BASE_PHYS + (uint32_t)(b * DPU_FLIP_BANK_STRIDE);
+		vm_offset_t va = ml_io_map_wcomb((vm_offset_t)dpu_bank_phys[b], DPU_FLIP_BANK_STRIDE);
+		if (va == 0) {
+			tell("display: DPU6 failed to map flip bank %u at %#x\n", b, dpu_bank_phys[b]);
+			return;
+		}
+		dpu_bank_va[b] = (uint8_t *)va;
+		memcpy(dpu_bank_va[b], dpu_bank_va[0], frame_bytes);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	bool ok = dpu_flip_test_bank2(uefi_cb);
+	if (!ok && smmu != 0 && mdp_slot != ~0u) {
+		lck_mtx_lock(&hakios_smmu_lock);
+		bool ext = dpu_smmu_install_36mb_identity(smmu, mdp_slot, mdp_s2cr);
+		lck_mtx_unlock(&hakios_smmu_lock);
+		if (ext) {
+			ok = dpu_flip_test_bank2(dpu_smmu_ext.cb);
+			if (!ok) {
+				lck_mtx_lock(&hakios_smmu_lock);
+				dpu_smmu_restore_locked();
+				lck_mtx_unlock(&hakios_smmu_lock);
+			}
+		}
+	}
+	if (!ok) {
+		tell("display: DPU6 flip verification failed; falling back to TE-idle copy\n");
+		return;
+	}
+
+	dpu_active_bank = 0;
+	dpu_pending_bank = 0;
+	dpu_flip_ready = true;
+	tell("display: DPU6 triple-buffered zero-copy page-flipping ENABLED (%u banks: %#x / %#x / %#x, %ux%u)\n",
+	    DPU_FLIP_BANKS, dpu_bank_phys[0], dpu_bank_phys[1], dpu_bank_phys[2],
+	    (unsigned)vinfo.v_width, eff_h);
+}
+
+void hakios_display_panel_size(uint32_t *width, uint32_t *height);
+void
+hakios_display_panel_size(uint32_t *width, uint32_t *height)
+{
+	if (width != NULL) *width = dpu_panel_w;
+	if (height != NULL) *height = dpu_panel_h;
+}
+
+int hakios_display_flip_enabled(void);
+int
+hakios_display_flip_enabled(void)
+{
+	return dpu_flip_ready ? 1 : 0;
+}
+
+uint8_t *hakios_display_flip_back_buffer(unsigned *out_bank, uint8_t **out_front_va);
+uint8_t *
+hakios_display_flip_back_buffer(unsigned *out_bank, uint8_t **out_front_va)
+{
+	if (!dpu_flip_ready || dpu_mdp_map == 0) {
+		return NULL;
+	}
+	if (display_regs_alive() && (rd(dpu_mdp_map, DPU_CTL0_FLUSH) & DPU_CTL0_FLUSH_VIG0) == 0) {
+		dpu_active_bank = dpu_pending_bank;
+	}
+	unsigned next = (dpu_pending_bank + 1u) % DPU_FLIP_BANKS;
+	if (out_bank != NULL) *out_bank = next;
+	if (out_front_va != NULL) *out_front_va = dpu_bank_va[dpu_pending_bank];
+	return dpu_bank_va[next];
+}
+
+int hakios_display_flip_commit(unsigned bank, uint64_t *out_wait_ns);
+int
+hakios_display_flip_commit(unsigned bank, uint64_t *out_wait_ns)
+{
+	uint64_t start = mach_absolute_time(), elapsed = 0;
+
+	if (!dpu_flip_ready || dpu_mdp_map == 0 || bank >= DPU_FLIP_BANKS || !display_regs_alive()) {
+		return 0;
+	}
+	/*
+	 * If a previous flip is already queued in VIG0's shadow register and awaiting TE,
+	 * wait until that TE latches it so 90 fps animations pace smoothly at 1 frame/refresh
+	 * without overwriting an unshown frame.
+	 */
+	if ((rd(dpu_mdp_map, DPU_CTL0_FLUSH) & DPU_CTL0_FLUSH_VIG0) != 0) {
+		const uint64_t limit_ns = te_scan.frame_ns != 0 ? te_scan.frame_ns * 3 / 2 : 20000000ULL;
+		while ((rd(dpu_mdp_map, DPU_CTL0_FLUSH) & DPU_CTL0_FLUSH_VIG0) != 0) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
+			if (elapsed >= limit_ns || !display_regs_alive()) {
+				if (out_wait_ns != NULL) *out_wait_ns = elapsed;
+				return 0;
+			}
+			uint64_t ahead = hakios_display_next_frame_ns();
+			if (ahead > 900000ULL) {
+				uint64_t nap = ahead - 650000ULL;
+				if (nap > limit_ns - elapsed) nap = limit_ns - elapsed;
+				delay_for_interval((uint32_t)((nap + 999ULL) / 1000ULL), NSEC_PER_USEC);
+			} else if (ahead > 200000ULL) {
+				delay_for_interval(80, NSEC_PER_USEC);
+			} else {
+				delay(10);
+			}
+		}
+		dpu_active_bank = dpu_pending_bank;
+		/* Step 30 us clear of the TE latch edge before programming the next shadow address */
+		delay(30);
+	} else {
+		dpu_active_bank = dpu_pending_bank;
+	}
+
+	wr(dpu_mdp_map, DPU_VIG0_SRC0_ADDR, dpu_bank_phys[bank]);
+	wr(dpu_mdp_map, DPU_CTL0_FLUSH, DPU_CTL0_FLUSH_VIG0);
+	dpu_pending_bank = bank;
+	dpu_flips_total++;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
+	if (out_wait_ns != NULL) {
+		*out_wait_ns = elapsed;
+	}
+	return 1;
+}
+
+void hakios_display_quiesce(void);
+void
+hakios_display_quiesce(void)
+{
+	if (!dpu_flip_ready || dpu_mdp_map == 0) {
+		return;
+	}
+	dpu_flip_ready = false;
+	if (display_regs_alive()) {
+		unsigned shown = dpu_pending_bank;
+		uint32_t eff_h = dpu_panel_h != 0 ? dpu_panel_h : (uint32_t)vinfo.v_height;
+		size_t bytes = (size_t)vinfo.v_rowbytes * eff_h;
+		if (shown != 0 && shown < DPU_FLIP_BANKS && dpu_bank_va[0] != NULL && dpu_bank_va[shown] != NULL) {
+			memcpy(dpu_bank_va[0], dpu_bank_va[shown], bytes);
+			__asm__ volatile("dsb sy" ::: "memory");
+		}
+		wr(dpu_mdp_map, DPU_VIG0_SRC0_ADDR, DPU_FLIP_BASE_PHYS);
+		wr(dpu_mdp_map, DPU_CTL0_FLUSH, DPU_CTL0_FLUSH_VIG0);
+		for (unsigned i = 0; i < 250 && (rd(dpu_mdp_map, DPU_CTL0_FLUSH) & DPU_CTL0_FLUSH_VIG0); i++) {
+			delay(100);
+		}
+	}
+	if (dpu_smmu_ext.active) {
+		const bool lock = ml_get_interrupts_enabled() != FALSE;
+		if (lock) lck_mtx_lock(&hakios_smmu_lock);
+		dpu_smmu_restore_locked();
+		if (lock) lck_mtx_unlock(&hakios_smmu_lock);
+	}
+	tell("display: DPU6 flip quiesced to 0x9c000000 (%u flips shown)\n", dpu_flips_total);
+}
+
 SYSCTL_PROC(_kern_hakios, OID_AUTO, backlight_factor,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
     sysctl_backlight_factor, "I", "display backlight factor in permille (0=off..1000=full)");
@@ -978,6 +1569,13 @@ hakios_brightness_init(void)
 	}
 
 	brightness_ready = true;
+	{
+		uint32_t dpu_probe = 1;
+		(void)PE_parse_boot_argn("dpu_probe", &dpu_probe, sizeof(dpu_probe));
+		if (dpu_probe != 0) {
+			thyme_dpu_readonly_probe();
+		}
+	}
 	{
 		/* Map SM8250 DPU INTF_1 (0x0ae6b800) using 16 KB page alignment */
 		vm_offset_t intf_page = ml_io_map((vm_offset_t)(INTF1_PHYS & ~0x3fffUL), 0x4000);
@@ -1059,6 +1657,7 @@ hakios_brightness_init(void)
 	}
 	tell("display: THYME brightness ready: DSI_CTRL=%#x, %d permille -> level %u (%s)\n",
 	    control, brightness_permille, level, ok ? "ok" : "skipped");
+	thyme_dpu_flip_init();
 	uint32_t dsi_probe_enabled = 0;
 	if (PE_parse_boot_argn("panel_dsi_probe", &dsi_probe_enabled, sizeof(dsi_probe_enabled)) &&
 	    dsi_probe_enabled) {

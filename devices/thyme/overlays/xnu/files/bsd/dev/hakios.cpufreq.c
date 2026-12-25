@@ -12,6 +12,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
@@ -34,6 +35,8 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+extern lck_mtx_t hakios_rsc_lock;
+void hakios_cpufreq_touch_boost(void);
 
 /*
  * The loader's log as well: this runs early, and the kernel's own log of a run keeps only its end. With
@@ -114,9 +117,16 @@ static uint32_t epss_khz[EPSS_DOMAINS][EPSS_TABLE_ROWS];
 static uint32_t epss_startup_max_khz = STARTUP_MAX_KHZ;
 static int epss_startup_cap[EPSS_DOMAINS];
 static uint64_t epss_startup_deadline;
+static uint64_t epss_touch_boost_until;
+static bool epss_touch_boosted;
 static bool cpufreq_dvfs_active;
 static int cpu_dvfs_switches;
+static int cpu_touch_boosts;
 static bool epss_cycles_ready;
+
+#define TOUCH_BOOST_MS 1500u
+
+static void ddr_update_dynamic(bool want_idle);
 
 /* The DVFS decision and its EPSS write share the thermal cap's lock. */
 static LCK_GRP_DECLARE(epss_group, "thyme-epss");
@@ -125,6 +135,9 @@ static LCK_MTX_DECLARE(epss_lock, &epss_group);
 SYSCTL_INT(_kern_hakios, OID_AUTO, cpu_dvfs_switches,
     CTLFLAG_RD | CTLFLAG_ANYBODY, &cpu_dvfs_switches, 0,
     "Number of runtime SM8250 EPSS CPU DVFS transitions");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cpu_touch_boosts,
+    CTLFLAG_RD | CTLFLAG_ANYBODY, &cpu_touch_boosts, 0,
+    "Number of immediate touch-boost wakeups");
 
 static int
 startup_row(uint32_t domain, int top)
@@ -265,6 +278,28 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_dvfs_requested_khz,
     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, cpu_dvfs_requested_khz,
     "S,epss_khz", "EPSS requested frequency in kHz for the silver, gold and prime domains");
 
+static int
+sysctl_cpu_freq_mhz(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[64];
+	uint32_t mhz[EPSS_DOMAINS] = { 0 };
+
+	lck_mtx_lock(&epss_lock);
+	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+		if (epss_top[d] >= 0 && epss_base[d] != 0) {
+			int row = (int)*(volatile uint32_t *)(epss_base[d] + EPSS_PERF_STATE);
+			mhz[d] = hakios_cpufreq_khz(d, row) / 1000u;
+		}
+	}
+	lck_mtx_unlock(&epss_lock);
+	snprintf(buf, sizeof(buf), "%u/%u/%u", mhz[0], mhz[1], mhz[2]);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_freq_mhz,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
+    sysctl_cpu_freq_mhz, "A", "Current EPSS frequency in MHz (silver/gold/prime)");
+
 /* Physical core numbering follows the stock thyme DTB, even with a CPU mask. */
 struct epss_cycle_sample {
 	uint64_t timestamp_ns, idle_ns;
@@ -310,17 +345,25 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_epss_cycles,
     "S,epss_cycle_samples", "Physical CPU cycle counters, idle time and requested frequency");
 
 static int
-cpufreq_idle_row(uint32_t domain, int cap)
+cpufreq_idle_row(__unused uint32_t domain, __unused int cap)
 {
-	int idle_row = cap / 3;
+	return 0;
+}
 
-	for (int r = 0; r <= cap; r++) {
-		if (epss_khz[domain][r] >= 600000) {
-			idle_row = r;
-			break;
-		}
+void
+hakios_cpufreq_touch_boost(void)
+{
+	uint64_t deadline;
+
+	if (!cpufreq_dvfs_active) {
+		return;
 	}
-	return idle_row <= cap ? idle_row : cap;
+	clock_interval_to_deadline(TOUCH_BOOST_MS, NSEC_PER_MSEC, &deadline);
+	os_atomic_store(&epss_touch_boost_until, deadline, release);
+	if (!os_atomic_load(&epss_touch_boosted, acquire)) {
+		os_atomic_inc(&cpu_touch_boosts, relaxed);
+		thread_wakeup((event_t)&epss_touch_boost_until);
+	}
 }
 
 struct cpu_idle_sample {
@@ -367,12 +410,26 @@ cpufreq_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
 
 	for (;;) {
 		uint32_t max_busy[EPSS_DOMAINS] = { 0 };
-		uint64_t now, dt;
+		uint64_t wait_deadline, now, dt, dt_ns = 0;
 
-		delay_for_interval(200, NSEC_PER_MSEC);
+		clock_interval_to_deadline(200, NSEC_PER_MSEC, &wait_deadline);
+		(void)assert_wait_deadline((event_t)&epss_touch_boost_until, THREAD_UNINT, wait_deadline);
+		if (!os_atomic_load(&epss_touch_boosted, relaxed) &&
+		    mach_absolute_time() < os_atomic_load(&epss_touch_boost_until, acquire)) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+
 		now = mach_absolute_time();
+		bool touch_boost = now < os_atomic_load(&epss_touch_boost_until, acquire);
+		os_atomic_store(&epss_touch_boosted, touch_boost, release);
 		dt = now > then ? now - then : 1;
-		then = now;
+		absolutetime_to_nanoseconds(dt, &dt_ns);
+		bool full_tick = dt_ns >= 100ULL * NSEC_PER_MSEC;
+		if (full_tick) {
+			then = now;
+		}
 		if (startup_pending && now >= epss_startup_deadline) {
 			startup_pending = false;
 			startup_releasing = true;
@@ -388,17 +445,20 @@ cpufreq_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
 			tell("cpufreq: startup ceiling released; ordinary DVFS with thermal limits\n");
 		}
 
-		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-			uint32_t pct, domain = domain_of(topology->cpus[i].phys_id);
+		if (full_tick) {
+			for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+				uint32_t pct, domain = domain_of(topology->cpus[i].phys_id);
 
-			if (!sample_cpu_busy(i, &idle_before[i], dt, &pct)) {
-				continue;
-			}
-			if (domain < EPSS_DOMAINS && pct > max_busy[domain]) {
-				max_busy[domain] = pct;
+				if (!sample_cpu_busy(i, &idle_before[i], dt, &pct)) {
+					continue;
+				}
+				if (domain < EPSS_DOMAINS && pct > max_busy[domain]) {
+					max_busy[domain] = pct;
+				}
 			}
 		}
 
+		bool all_quiet = !touch_boost && !startup_pending && !startup_releasing;
 		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
 			if (epss_top[d] < 0) {
 				continue;
@@ -408,39 +468,51 @@ cpufreq_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
 			const int cap = effective_cap(d, now);
 			const int idle_r = cpufreq_idle_row(d, cap);
 			const int mid_r = idle_r + (cap - idle_r) / 3;
+			const int boost_r = idle_r + (cap - idle_r) / 2;
 			int target = epss_cur_row[d];
 
-			/* Thresholds aligned with printlndarling/hakios-thyme 6f7bcfcc. */
-			if (max_busy[d] >= 90) {
+			if (full_tick) {
+				/* Thresholds aligned with printlndarling/hakios-thyme 6f7bcfcc. */
+				if (max_busy[d] >= 90) {
+					quiet_ticks[d] = 0;
+					busy_ticks[d]++;
+					if (target < mid_r) {
+						target = mid_r;
+					} else if (busy_ticks[d] >= 6 && target < cap) {
+						target = MIN(cap, target + 1);
+					}
+				} else if (max_busy[d] >= 50) {
+					busy_ticks[d] = 0;
+					quiet_ticks[d] = 0;
+					if (target < mid_r) {
+						target = mid_r;
+					} else if (target > mid_r) {
+						target = MAX(mid_r, target - 1);
+					}
+				} else if (max_busy[d] < 25) {
+					busy_ticks[d] = 0;
+					quiet_ticks[d]++;
+					if (target > mid_r) {
+						target = mid_r;
+					} else if (quiet_ticks[d] >= 2) {
+						target = idle_r;
+					}
+				} else {
+					busy_ticks[d] = 0;
+					quiet_ticks[d] = 0;
+					if (target > mid_r) {
+						target = mid_r;
+					}
+				}
+			}
+			if (touch_boost) {
 				quiet_ticks[d] = 0;
-				busy_ticks[d]++;
-				if (target < mid_r) {
-					target = mid_r;
-				} else if (busy_ticks[d] >= 6 && target < cap) {
-					target = MIN(cap, target + 1);
+				if (target < boost_r) {
+					target = boost_r;
 				}
-			} else if (max_busy[d] >= 50) {
-				busy_ticks[d] = 0;
-				quiet_ticks[d] = 0;
-				if (target < mid_r) {
-					target = mid_r;
-				} else if (target > mid_r) {
-					target = MAX(mid_r, target - 1);
-				}
-			} else if (max_busy[d] < 25) {
-				busy_ticks[d] = 0;
-				quiet_ticks[d]++;
-				if (target > mid_r) {
-					target = mid_r;
-				} else if (quiet_ticks[d] >= 2) {
-					target = idle_r;
-				}
-			} else {
-				busy_ticks[d] = 0;
-				quiet_ticks[d] = 0;
-				if (target > mid_r) {
-					target = mid_r;
-				}
+			}
+			if (quiet_ticks[d] < 2) {
+				all_quiet = false;
 			}
 			if (target > cap) {
 				target = cap;
@@ -461,6 +533,7 @@ cpufreq_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
 				    log_release ? "startup release" : "dvfs", d, target, epss_khz[d][target] / 1000);
 			}
 		}
+		ddr_update_dynamic(all_quiet);
 	}
 }
 
@@ -785,7 +858,16 @@ ddr_slots(void)
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
+static uint32_t ddr_active_vote, ddr_idle_vote, ddr_cur_vote;
+static int ddr_dvfs_switches;
 static bool ddr_voted;
+
+SYSCTL_UINT(_kern_hakios, OID_AUTO, ddr_vote,
+    CTLFLAG_RD | CTLFLAG_ANYBODY, &ddr_cur_vote, 0,
+    "Current RPMh LPDDR5 bandwidth vote");
+SYSCTL_INT(_kern_hakios, OID_AUTO, ddr_dvfs_switches,
+    CTLFLAG_RD | CTLFLAG_ANYBODY, &ddr_dvfs_switches, 0,
+    "Number of runtime RPMh LPDDR5 bandwidth transitions");
 
 static uint32_t
 cmd_db_address(const char *name)
@@ -817,11 +899,19 @@ cmd_db_address(const char *name)
 static bool
 ddr_rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 {
-	uint32_t irq_enable = *(volatile uint32_t *)TCS_REG(0x00);
+	const bool lock = ml_get_interrupts_enabled() != FALSE;
+	uint32_t irq_enable;
 	bool done = false;
 
+	if (lock) {
+		lck_mtx_lock(&hakios_rsc_lock);
+	}
+	irq_enable = *(volatile uint32_t *)TCS_REG(0x00);
 	for (int i = 0; *(volatile uint32_t *)TCS_REG(0x18) == 0; i++) {
 		if (i > 2000) {
+			if (lock) {
+				lck_mtx_unlock(&hakios_rsc_lock);
+			}
 			tell("ddr: RPMh: the command slots stay busy\n");
 			return false;
 		}
@@ -852,6 +942,9 @@ ddr_rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 	*(volatile uint32_t *)TCS_REG(0x10) = 0;
 	*(volatile uint32_t *)TCS_REG(0x08) = 1;
 	*(volatile uint32_t *)TCS_REG(0x00) = irq_enable;
+	if (lock) {
+		lck_mtx_unlock(&hakios_rsc_lock);
+	}
 	if (!done) {
 		tell("ddr: RPMh: no answer to the vote\n");
 	}
@@ -868,11 +961,35 @@ ddr_vote(uint32_t vote)
 }
 
 static void
+ddr_update_dynamic(bool want_idle)
+{
+	uint32_t want;
+
+	if (!ddr_voted || ddr_active_vote == 0 || ddr_idle_vote == 0) {
+		return;
+	}
+	want = want_idle ? ddr_idle_vote : ddr_active_vote;
+	if (want == ddr_cur_vote) {
+		return;
+	}
+	if (ddr_vote(want)) {
+		uint32_t prev = ddr_cur_vote;
+		ddr_cur_vote = want;
+		if (++ddr_dvfs_switches <= 16) {
+			tell("ddr: dynamic bandwidth vote %u -> %u (%s)\n",
+			    prev, want, want_idle ? "idle" : "active");
+		}
+	}
+}
+
+static void
 ddr_raise(void)
 {
 	uint32_t vote = 0x3fff;
+	uint32_t idle_vote = DDR_REST;
 
 	PE_parse_boot_argn("ddr_vote", &vote, sizeof(vote));
+	PE_parse_boot_argn("ddr_idle", &idle_vote, sizeof(idle_vote));
 	ddr_mc0 = cmd_db_address("MC0");
 	ddr_sh0 = cmd_db_address("SH0");
 	ddr_acv = cmd_db_address("ACV");
@@ -880,12 +997,22 @@ ddr_raise(void)
 		tell("ddr: no vote (MC0 %#x, SH0 %#x, ACV %#x, vote %u)\n", ddr_mc0, ddr_sh0, ddr_acv, vote);
 		return;
 	}
+	if (idle_vote == 0 || idle_vote > vote) {
+		idle_vote = MIN((uint32_t)DDR_REST, vote);
+	}
 	ddr_rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
 	ddr_voted = ddr_vote(vote);
-	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
+	if (ddr_voted) {
+		ddr_active_vote = vote;
+		ddr_idle_vote = idle_vote;
+		ddr_cur_vote = vote;
+	}
+	tell("ddr: memory bandwidth vote %u (idle %u) on MC0 (%#x) and SH0 (%#x)%s\n",
+	    vote, idle_vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */
+extern void hakios_display_quiesce(void);
 void hakios_ddr_quiesce(void);
 
 void
@@ -895,6 +1022,7 @@ hakios_ddr_quiesce(void)
 	uint32_t rest = DDR_REST, data[2];
 	bool done;
 
+	hakios_display_quiesce();
 	if (!ddr_voted) {
 		return;
 	}
